@@ -1,30 +1,38 @@
 """
-RSS Security News Bot - Final Edition v10
-==========================================
-۱. حذف [اخبار منتخب] از پیام‌های مقاله
-۲. RTL Fix: RLM (U+200F) در ابتدای خطوط فارسی — کلمات انگلیسی جابجا نمی‌شوند
-۳. پیام پایان: مدل‌های AI استفاده‌شده + مدل‌های cooldown
-۴. is_recent: بدون تاریخ → True
-۵. MAX_UNDATED_HTML=1 / MAX_UNDATED_RSS=3
-۶. ETag + Thread-Local + 6-Layer fetch
-۷. Cleanup: فقط cap by size (50000)
-۸. Markdown → HTML با پاک‌سازی ** اورفان
-۹. Auto-Delete پیام‌های وضعیت (sync_delete برای پایان)
-۱۰. link_preview_options + Prompt: نام‌های خاص ترجمه نشود
+RSS Security News Bot - v11
+===========================
+Based on v10 (Persian prompts, filters, RTL fix, model fail-over are unchanged).
+
+What's new in v11
+-----------------
+* Feed management from Telegram (processed at the start of every run):
+    /list                 show all feeds (numbered)
+    /add <url> [all]      add a feed (page URLs are auto-discovered)
+    /remove <n|url|word>  delete a feed
+    /export [opml|txt]    receive the feed list as a file
+  ...and the same from the command line:  python script.py add|remove|list|export
+* Bug fixes: failed feeds were reported as "successful" and variants never tried,
+  deferred / retry entries were lost behind HTTP 304, Telegram HTML cut in the middle
+  of a tag, Markdown status message broken by "_" in URLs, global socket timeout,
+  corrupt-state flood protection, bot token redaction in logs, and more.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import html
+import ipaddress
 import json
+import logging
 import os
 import re
-import socket
+import sys
 import threading
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse, urljoin
@@ -32,15 +40,23 @@ from urllib.parse import urlparse, urljoin
 import feedparser
 import listparser
 import requests
+import urllib3
 from bs4 import BeautifulSoup
+from lxml import etree
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 warnings.filterwarnings("ignore", message="Unverified HTTPS request")
-requests.packages.urllib3.disable_warnings()
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-from google import genai
-from google.genai import types
+try:
+    from google import genai
+    from google.genai import types
+    GENAI_AVAILABLE = True
+except ImportError:
+    genai = None  # type: ignore
+    types = None  # type: ignore
+    GENAI_AVAILABLE = False
 
 try:
     from groq import Groq
@@ -48,47 +64,76 @@ try:
 except ImportError:
     GROQ_AVAILABLE = False
 
-from curl_cffi import requests as cffi_requests
-
-import logging
-logging_format = "%(asctime)s [%(levelname)s] %(message)s"
-logging.basicConfig(level=logging.INFO, format=logging_format, datefmt="%H:%M:%S")
-logger = logging.getLogger("rss_security_bot")
+try:
+    from curl_cffi import requests as cffi_requests
+    CFFI_AVAILABLE = True
+except ImportError:
+    cffi_requests = None  # type: ignore
+    CFFI_AVAILABLE = False
 
 # ============================================================
 # CONFIG
 # ============================================================
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int((os.getenv(name) or "").strip() or default)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float((os.getenv(name) or "").strip() or default)
+    except ValueError:
+        return default
+
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("CHAT_ID", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 
-OPML_FILE = "feeds.opml"
-STATE_FILE = "seen_ids.json"
+# Optional: comma separated Telegram user ids allowed to run /add /remove.
+# Empty = anyone who can write in CHAT_ID (fine for a private chat / your own channel).
+ADMIN_USER_IDS: Set[int] = {
+    int(x) for x in re.split(r"[,\s]+", os.getenv("ADMIN_USER_IDS", ""))
+    if x.strip().lstrip("-").isdigit()
+}
+# Only for local testing / self-hosted feeds (RSSHub on localhost ...)
+ALLOW_PRIVATE_HOSTS = os.getenv("ALLOW_PRIVATE_HOSTS", "").strip().lower() in ("1", "true", "yes")
+
+OPML_FILE = os.getenv("OPML_FILE", "feeds.opml")
+STATE_FILE = os.getenv("STATE_FILE", "seen_ids.json")
 
 MAX_WORKERS = 8
-POSTS_PER_FEED = int(os.getenv("POSTS_PER_FEED", "100"))
+POSTS_PER_FEED = _env_int("POSTS_PER_FEED", 100)
 MAX_UNDATED_ENTRIES_PER_FEED = 3     # برای RSS عادی
 MAX_UNDATED_ENTRIES_HTML_FEED = 1    # برای HTML feeds (Digital Whisper)
-MAX_AGE_DAYS = int(os.getenv("MAX_AGE_DAYS", "7"))
+MAX_AGE_DAYS = _env_int("MAX_AGE_DAYS", 7)
 FUTURE_TOLERANCE = timedelta(hours=6)
-MAX_RETRIES = int(os.getenv("MAX_RETRIES", "5"))
-MAX_ENTRIES_PER_RUN = int(os.getenv("MAX_ENTRIES_PER_RUN", "100"))
+MAX_RETRIES = _env_int("MAX_RETRIES", 5)
+MAX_ENTRIES_PER_RUN = _env_int("MAX_ENTRIES_PER_RUN", 100)
 
 FEED_TIMEOUT = 15
 ARTICLE_TIMEOUT = 20
 TELEGRAM_TIMEOUT = 10
-GEMINI_DELAY = 5.0
+GEMINI_DELAY = _env_float("GEMINI_DELAY", 5.0)
 MODEL_COOLDOWN_SECONDS = 1800
 TRANSIENT_COOLDOWN_SECONDS = 300
+QUOTA_COOLDOWN_SECONDS = 6 * 3600     # daily quota exhausted -> skip model for the rest of the run
 TELEGRAM_MAX_LEN = 4096
 
 MAX_URL_VARIANTS = 10
 MAX_DISCOVERED_FEEDS = 5
 MAX_STATE_SIZE = 50000
+MAX_PENDING = 1000                    # deferred / to-retry entries kept between runs
+MIN_TITLE_DEDUP_LEN = 12              # shorter titles ("Update", "News") are not used for dedupe
+VARIANT_SKIP_AFTER_FAILS = 3          # stop trying URL variants for feeds failing this many runs
+HEALTH_WARN_AFTER_FAILS = 5           # warn in the status message after this many failed runs
 
-AUTO_DELETE_DELAY = 120
+AUTO_DELETE_DELAY = _env_int("AUTO_DELETE_DELAY", 120)   # 0 = keep status messages
+SEED_NEW_FEEDS = os.getenv("SEED_NEW_FEEDS", "1").strip() != "0"
 
 # ✅ RTL Fix
 RLM = "\u200f"  # Right-to-Left Mark
@@ -98,6 +143,28 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 )
+
+# ============================================================
+# LOGGING (the bot token is never printed)
+# ============================================================
+
+class _RedactFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if BOT_TOKEN:
+            try:
+                msg = record.getMessage()
+            except Exception:
+                return True
+            if BOT_TOKEN in msg:
+                record.msg = msg.replace(BOT_TOKEN, "***")
+                record.args = ()
+        return True
+
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
+logger = logging.getLogger("rss_security_bot")
+for _h in logging.getLogger().handlers:
+    _h.addFilter(_RedactFilter())
 
 # ============================================================
 # MODEL CONFIGURATION
@@ -137,9 +204,16 @@ def is_transient_error(reason: str) -> bool:
     r = reason.lower()
     return ("connection" in r or "429" in reason or "timeout" in r or "rate limit" in r)
 
+def is_quota_exhausted(reason: str) -> bool:
+    """Daily quota (TPD/RPD) — retrying in 5 minutes is pointless."""
+    r = reason.lower()
+    return any(s in r for s in ("per day", "perday", "(tpd)", "(rpd)", "daily"))
+
 def cooldown_for(reason: str) -> int:
     if "Invalid filter" in reason or "Empty analysis" in reason:
         return 0
+    if is_quota_exhausted(reason):
+        return QUOTA_COOLDOWN_SECONDS
     if is_transient_error(reason):
         return TRANSIENT_COOLDOWN_SECONDS
     return MODEL_COOLDOWN_SECONDS
@@ -167,6 +241,7 @@ def mark_model_error(model_key: str, reason: str = "") -> None:
 def record_model_usage(model_key: str) -> None:
     """ثبت موفقیت یک مدل برای آمار پایانی."""
     model_usage[model_key] = model_usage.get(model_key, 0) + 1
+
 
 # ============================================================
 # INTERESTS
@@ -208,7 +283,7 @@ def build_interests_prompt() -> str:
 INTERESTS_PROMPT = build_interests_prompt()
 
 # ============================================================
-# HTTP SESSION (Thread-Local) + DNS CACHE
+# HTTP SESSION (Thread-Local)
 # ============================================================
 
 def build_session() -> requests.Session:
@@ -218,9 +293,10 @@ def build_session() -> requests.Session:
         "Accept": "*/*",
         "Accept-Language": "en-US,en;q=0.9",
     })
+    # POST is intentionally NOT retried: a retried sendMessage could post twice.
     retry = Retry(total=1, connect=1, read=1, backoff_factor=0.3,
                   status_forcelist=[500, 502, 503, 504],
-                  allowed_methods=frozenset(["GET", "POST"]))
+                  allowed_methods=frozenset(["GET"]))
     adapter = HTTPAdapter(max_retries=retry)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
@@ -234,13 +310,28 @@ def get_http() -> requests.Session:
     return _thread_local.http
 
 def is_safe_url(url: Optional[str]) -> bool:
+    """http(s) only, and no localhost / private / link-local IP literals (SSRF guard)."""
     if not url:
         return False
     try:
         parsed = urlparse(url)
-        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False
+        if ALLOW_PRIVATE_HOSTS:
+            return True
+        host = (parsed.hostname or "").lower()
+        if not host or host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return True  # a normal hostname
+        return not (ip.is_private or ip.is_loopback or ip.is_link_local
+                    or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
     except Exception:
         return False
+
+_TRACKING_PARAMS = {"fbclid", "gclid", "ref", "ref_src", "alt", "mc_cid", "mc_eid"}
 
 def normalize_url(url: str) -> str:
     try:
@@ -252,77 +343,78 @@ def normalize_url(url: str) -> str:
         path = parsed.path.rstrip("/") or "/"
         query = ""
         if parsed.query:
-            params = [p for p in parsed.query.split("&")
-                     if not any(t in p.split("=")[0].lower()
-                               for t in ["utm_", "fbclid", "gclid", "ref", "alt"])]
+            params = []
+            for p in parsed.query.split("&"):
+                name = p.split("=")[0].lower()
+                if name.startswith("utm_") or name in _TRACKING_PARAMS:
+                    continue
+                params.append(p)
             if params:
                 query = "?" + "&".join(params)
         return f"{scheme}://{netloc}{path}{query}"
     except Exception:
         return url
 
-_dns_cache: Dict[str, Tuple[float, int]] = {}
-_dns_cache_ttl = 300
-
-def check_dns(hostname: str) -> bool:
-    now = time.time()
-    cached = _dns_cache.get(hostname)
-    if cached and (now - cached[0]) < _dns_cache_ttl:
-        return True
-    try:
-        socket.setdefaulttimeout(3)
-        socket.gethostbyname(hostname)
-        _dns_cache[hostname] = (now, _dns_cache_ttl)
-        return True
-    except Exception:
-        return False
+_DNS_ERROR_HINTS = ("name or service not known", "nodename nor servname", "failed to resolve",
+                    "name resolution", "getaddrinfo", "could not resolve")
+_FALLBACK_STATUS = (401, 403, 418, 429, 503)
 
 def fetch_url(url: str, timeout: int, extra_headers: Optional[Dict] = None,
               allow_304: bool = False) -> Optional[requests.Response]:
+    """requests first; curl_cffi (browser TLS fingerprint) only when the site blocks us
+    (401/403/418/429/503 or a connection reset); verify=False only after an SSL error.
+    DNS failures, timeouts and 404s fail fast instead of burning ~90s per dead feed."""
     http = get_http()
+    kwargs: Dict[str, Any] = {"timeout": timeout, "allow_redirects": True}
+    if extra_headers:
+        kwargs["headers"] = extra_headers
+    ssl_problem = False
     try:
-        kwargs = {"timeout": timeout, "allow_redirects": True}
-        if extra_headers:
-            kwargs["headers"] = extra_headers
         response = http.get(url, **kwargs)
-        if response.status_code == 200:
+        if response.status_code == 200 or (allow_304 and response.status_code == 304):
             return response
-        if allow_304 and response.status_code == 304:
-            return response
-        if response.status_code not in (403, 418, 503, 401):
-            logger.warning("[FETCH] %s | HTTP %d | requests", url, response.status_code)
+        if response.status_code not in _FALLBACK_STATUS:
+            logger.warning("[FETCH] %s | HTTP %d", url, response.status_code)
+            return None
+    except requests.exceptions.SSLError as e:
+        ssl_problem = True
+        logger.info("  [HTTP] SSL error → fallback: %s | %s", url, str(e)[:80])
+    except requests.exceptions.Timeout:
+        logger.info("  [HTTP] timeout: %s", url)
+        return None
+    except requests.exceptions.ConnectionError as e:
+        if any(h in str(e).lower() for h in _DNS_ERROR_HINTS):
+            logger.info("  [HTTP] DNS failure: %s", url)
+            return None
+        logger.info("  [HTTP] connection error → fallback: %s | %s", url, str(e)[:80])
     except Exception as e:
-        error_msg = str(e)
-        if "SSL" in error_msg or "CERTIFICATE" in error_msg:
-            logger.info("  [HTTP] SSL Error → bypass: %s", url)
-        else:
-            logger.info("  [HTTP] requests failed: %s | %s", url, error_msg[:80])
-    for imp in ["chrome", "chrome120", "safari", "edge"]:
+        logger.info("  [HTTP] requests failed: %s | %s", url, str(e)[:80])
+        return None
+
+    if CFFI_AVAILABLE:
+        for imp in ("chrome", "safari", "edge"):
+            try:
+                ckw: Dict[str, Any] = {"impersonate": imp, "timeout": timeout, "allow_redirects": True}
+                if extra_headers:
+                    ckw["headers"] = extra_headers
+                response = cffi_requests.get(url, **ckw)
+                if response.status_code == 200 or (allow_304 and response.status_code == 304):
+                    logger.info("  [HTTP] ✅ curl_cffi/%s: %s", imp, url)
+                    return response
+            except Exception as e:
+                if "timed out" in str(e).lower() or "timeout" in str(e).lower():
+                    break
+                continue
+    if ssl_problem:
         try:
-            kwargs = {"impersonate": imp, "timeout": timeout, "allow_redirects": True}
-            if extra_headers:
-                kwargs["headers"] = extra_headers
-            response = cffi_requests.get(url, **kwargs)
-            if response.status_code == 200:
-                logger.info("  [HTTP] ✅ curl_cffi/%s: %s", imp, url)
+            response = http.get(url, verify=False, **kwargs)
+            if response.status_code == 200 or (allow_304 and response.status_code == 304):
+                logger.info("  [HTTP] ✅ verify=False: %s", url)
                 return response
-            if allow_304 and response.status_code == 304:
-                logger.info("  [HTTP] ✅ curl_cffi/%s 304: %s", imp, url)
-                return response
-        except Exception:
-            continue
-    try:
-        kwargs = {"timeout": timeout, "allow_redirects": True, "verify": False}
-        if extra_headers:
-            kwargs["headers"] = extra_headers
-        response = http.get(url, **kwargs)
-        if response.status_code == 200:
-            logger.info("  [HTTP] ✅ verify=False: %s", url)
-            return response
-        if allow_304 and response.status_code == 304:
-            return response
-    except Exception as e:
-        logger.warning("[FETCH] %s | ALL failed | %s", url, str(e)[:80])
+        except Exception as e:
+            logger.warning("[FETCH] %s | all methods failed | %s", url, str(e)[:80])
+            return None
+    logger.warning("[FETCH] %s | all methods failed", url)
     return None
 
 # ============================================================
@@ -332,14 +424,14 @@ def fetch_url(url: str, timeout: int, extra_headers: Optional[Dict] = None,
 gemini_client = None
 groq_client = None
 
-if GEMINI_API_KEY:
+if GEMINI_API_KEY and GENAI_AVAILABLE:
     try:
         gemini_client = genai.Client(api_key=GEMINI_API_KEY)
         logger.info("Gemini initialized.")
     except Exception as e:
         logger.error("Gemini init failed: %s", e)
 else:
-    logger.warning("GEMINI_API_KEY missing.")
+    logger.warning("GEMINI_API_KEY missing or google-genai not installed.")
 
 if GROQ_AVAILABLE and GROQ_API_KEY:
     try:
@@ -355,68 +447,106 @@ else:
 # STATE
 # ============================================================
 
-def load_state() -> Tuple[Dict, Dict, Dict, Dict, Dict]:
-    if not os.path.exists(STATE_FILE):
-        return {}, {}, {}, {}, {}
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
+class StateCorrupt(RuntimeError):
+    pass
+
+
+def title_hash_of(title: str) -> str:
+    t = (title or "").lower().strip()
+    if len(t) < MIN_TITLE_DEDUP_LEN:
+        return ""
+    return hashlib.sha256(t.encode("utf-8")).hexdigest()
+
+
+@dataclass
+class State:
+    seen: Dict[str, float] = field(default_factory=dict)
+    retries: Dict[str, int] = field(default_factory=dict)
+    seen_urls: Dict[str, float] = field(default_factory=dict)
+    seen_titles: Dict[str, float] = field(default_factory=dict)
+    etags: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    pending: Dict[str, Dict[str, Any]] = field(default_factory=dict)       # deferred / to-retry entries
+    feed_health: Dict[str, Dict[str, Any]] = field(default_factory=dict)   # {url: {fails, last_ok}}
+    tg_offset: int = 0                                                      # last handled Telegram update_id
+
+    @staticmethod
+    def _as_dict(value: Any) -> Dict:
+        if isinstance(value, list):
+            return {k: 0.0 for k in value}
+        return value if isinstance(value, dict) else {}
+
+    @classmethod
+    def load(cls, path: str = STATE_FILE) -> "State":
+        if not os.path.exists(path):
+            return cls()
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            # An empty state would re-send every article of the last week, so stop instead.
+            raise StateCorrupt(f"{path} cannot be read: {e}") from e
         if not isinstance(data, dict):
-            return {}, {}, {}, {}, {}
-        seen = data.get("seen", {})
-        if isinstance(seen, list):
-            seen = {k: 0.0 for k in seen}
-        seen_urls = data.get("seen_urls", {})
-        if isinstance(seen_urls, list):
-            seen_urls = {k: 0.0 for k in seen_urls}
-        seen_titles = data.get("seen_titles", {})
-        if isinstance(seen_titles, list):
-            seen_titles = {k: 0.0 for k in seen_titles}
-        etags = data.get("etags", {})
-        retries = data.get("retries", {})
-        return seen, retries, seen_urls, seen_titles, etags
-    except Exception as e:
-        logger.error("State load error: %s", e)
-        return {}, {}, {}, {}, {}
+            raise StateCorrupt(f"{path} has an unexpected format")
+        return cls(
+            seen=cls._as_dict(data.get("seen")),
+            retries=cls._as_dict(data.get("retries")),
+            seen_urls=cls._as_dict(data.get("seen_urls")),
+            seen_titles=cls._as_dict(data.get("seen_titles")),
+            etags=cls._as_dict(data.get("etags")),
+            pending=cls._as_dict(data.get("pending")),
+            feed_health=cls._as_dict(data.get("feed_health")),
+            tg_offset=int(data.get("tg_offset") or 0),
+        )
 
-def save_state(seen: Dict, retries: Dict, seen_urls: Dict,
-               seen_titles: Dict, etags: Dict) -> None:
-    try:
-        temp = STATE_FILE + ".tmp"
-        payload = {"seen": seen, "retries": retries, "seen_urls": seen_urls,
-                   "seen_titles": seen_titles, "etags": etags}
-        with open(temp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.replace(temp, STATE_FILE)
-    except Exception as e:
-        logger.error("State save error: %s", e)
+    def save(self, path: str = STATE_FILE) -> None:
+        try:
+            def ints(d: Dict) -> Dict:
+                return {k: int(v) for k, v in d.items()}
+            payload = {
+                "seen": ints(self.seen), "retries": self.retries,
+                "seen_urls": ints(self.seen_urls), "seen_titles": ints(self.seen_titles),
+                "etags": self.etags, "pending": self.pending,
+                "feed_health": self.feed_health, "tg_offset": self.tg_offset,
+            }
+            temp = path + ".tmp"
+            with open(temp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+            os.replace(temp, path)
+        except Exception as e:
+            logger.error("State save error: %s", e)
 
-def cleanup_state(seen: Dict, retries: Dict, seen_urls: Dict,
-                  seen_titles: Dict, etags: Dict
-                  ) -> Tuple[Dict, Dict, Dict, Dict, Dict]:
-    def cap_dict(d: Dict, name: str) -> Dict:
-        if len(d) > MAX_STATE_SIZE:
-            if all(isinstance(v, (int, float)) for v in d.values()):
-                sorted_items = sorted(d.items(), key=lambda x: x[1], reverse=True)
-            else:
-                sorted_items = list(d.items())
-            d = dict(sorted_items[:MAX_STATE_SIZE])
-            logger.info("[CLEANUP] %s: capped to %d", name, MAX_STATE_SIZE)
-        return d
-    seen = cap_dict(seen, "seen")
-    seen_urls = cap_dict(seen_urls, "seen_urls")
-    seen_titles = cap_dict(seen_titles, "seen_titles")
-    now = time.time()
-    old_etags = [k for k, v in etags.items()
-                 if now - v.get("last_fetch", 0) > 30 * 86400]
-    for k in old_etags:
-        del etags[k]
-    if old_etags:
-        logger.info("[CLEANUP] etags: removed %d stale (kept %d)", len(old_etags), len(etags))
-    if len(retries) > 500:
-        sorted_r = sorted(retries.items(), key=lambda x: x[1], reverse=True)
-        retries = dict(sorted_r[:200])
-    return seen, retries, seen_urls, seen_titles, etags
+    def mark_seen(self, entry_id: str, link: str, title: str, when: Optional[float] = None) -> None:
+        when = when or time.time()
+        if entry_id:
+            self.seen[entry_id] = when
+        if link:
+            self.seen_urls[normalize_url(link)] = when
+        th = title_hash_of(title)
+        if th:
+            self.seen_titles[th] = when
+
+    def cleanup(self) -> None:
+        def cap(d: Dict, name: str) -> Dict:
+            if len(d) > MAX_STATE_SIZE:
+                items = sorted(d.items(), key=lambda x: x[1], reverse=True)
+                d = dict(items[:MAX_STATE_SIZE])
+                logger.info("[CLEANUP] %s: capped to %d", name, MAX_STATE_SIZE)
+            return d
+        self.seen = cap(self.seen, "seen")
+        self.seen_urls = cap(self.seen_urls, "seen_urls")
+        self.seen_titles = cap(self.seen_titles, "seen_titles")
+        now = time.time()
+        old = [k for k, v in self.etags.items() if now - (v or {}).get("last_fetch", 0) > 30 * 86400]
+        for k in old:
+            del self.etags[k]
+        if old:
+            logger.info("[CLEANUP] etags: removed %d stale (kept %d)", len(old), len(self.etags))
+        if len(self.retries) > 500:
+            top = sorted(self.retries.items(), key=lambda x: x[1], reverse=True)
+            self.retries = dict(top[:200])
+        if len(self.pending) > MAX_PENDING:
+            newest = sorted(self.pending.items(), key=lambda kv: kv[1].get("pub") or [0], reverse=True)
+            self.pending = dict(newest[:MAX_PENDING])
 
 # ============================================================
 # TEXT CLEANING + MARKDOWN → HTML + RTL
@@ -483,91 +613,490 @@ def apply_rtl_marks(text: str) -> str:
     return "\n".join(fixed)
 
 # ============================================================
-# TELEGRAM (با Auto-Delete + sync_delete + RTL)
+# TELEGRAM (API wrapper, status messages, article messages)
 # ============================================================
 
-def _post_telegram(payload: Dict[str, Any], auto_delete: bool = False,
-                   sync_delete: bool = False) -> bool:
+def tg_api(method: str, payload: Optional[Dict[str, Any]] = None,
+           files: Optional[Dict[str, Any]] = None,
+           timeout: int = TELEGRAM_TIMEOUT) -> Tuple[bool, Dict[str, Any]]:
+    """Call a Bot API method. Returns (ok, json). Honors 429 retry_after once."""
+    if not BOT_TOKEN:
+        return False, {"description": "BOT_TOKEN missing"}
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    for attempt in range(2):
+        try:
+            if files:
+                resp = get_http().post(url, data=payload, files=files, timeout=max(timeout, 30))
+            else:
+                resp = get_http().post(url, json=payload, timeout=timeout)
+            try:
+                data = resp.json()
+            except ValueError:
+                data = {"description": resp.text[:300]}
+            if resp.ok and data.get("ok", True):
+                return True, data
+            if resp.status_code == 429 and attempt == 0:
+                wait = min(int((data.get("parameters") or {}).get("retry_after", 5)) + 1, 60)
+                logger.warning("Telegram 429 on %s → waiting %ds", method, wait)
+                time.sleep(wait)
+                continue
+            logger.error("Telegram %s error: %s %s", method, resp.status_code, str(data.get("description", ""))[:300])
+            return False, data
+        except Exception as e:
+            logger.error("Telegram %s exception: %s", method, e)
+            return False, {"description": str(e)}
+    return False, {}
+
+
+def _strip_tags(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", text))
+
+
+def tg_send_html(text: str, *, disable_notification: bool = False,
+                 link_preview: Optional[Dict[str, Any]] = None,
+                 plain_fallback: Optional[str] = None) -> Tuple[bool, Dict[str, Any]]:
+    """Send HTML; if Telegram can't parse it, resend as plain text instead of losing the message."""
     if not BOT_TOKEN or not CHAT_ID:
-        return False
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    try:
-        response = get_http().post(url, json=payload, timeout=TELEGRAM_TIMEOUT)
-        if response.ok:
-            if auto_delete or sync_delete:
-                try:
-                    result = response.json()
-                    message_id = result.get("result", {}).get("message_id")
-                    if message_id:
-                        threading.Thread(
-                            target=_delete_message_after_delay,
-                            args=(message_id, AUTO_DELETE_DELAY),
-                            daemon=not sync_delete
-                        ).start()
-                except Exception:
-                    pass
-            return True
-        logger.error("Telegram error: %s %s", response.status_code, response.text[:500])
-    except Exception as e:
-        logger.error("Telegram exception: %s", e)
-    return False
+        return False, {}
+    payload: Dict[str, Any] = {"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"}
+    if disable_notification:
+        payload["disable_notification"] = True
+    if link_preview is not None:
+        payload["link_preview_options"] = link_preview
+    ok, data = tg_api("sendMessage", payload)
+    if not ok and "parse entities" in str(data.get("description", "")).lower():
+        logger.warning("Telegram rejected the HTML → resending as plain text")
+        payload.pop("parse_mode", None)
+        payload["text"] = (plain_fallback if plain_fallback is not None else _strip_tags(text))[:TELEGRAM_MAX_LEN]
+        ok, data = tg_api("sendMessage", payload)
+    return ok, data
 
-def _delete_message_after_delay(message_id: int, delay: int) -> None:
-    time.sleep(delay)
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/deleteMessage"
-    try:
-        get_http().post(url, json={"chat_id": CHAT_ID, "message_id": message_id}, timeout=TELEGRAM_TIMEOUT)
-        logger.info("Auto-deleted status message %d after %ds", message_id, delay)
-    except Exception as e:
-        logger.warning("Auto-delete failed: %s", e)
 
-def send_status_message(text: str, sync_delete: bool = False) -> bool:
+_status_messages: List[Tuple[int, float]] = []   # (message_id, sent_at)
+
+
+def send_status_message(text: str) -> bool:
+    """Silent status message; deleted automatically by cleanup_status_messages()."""
     if len(text) > 4000:
-        text = text[:4000] + "\n... (Truncated)"
-    payload = {"chat_id": CHAT_ID, "text": text, "parse_mode": "Markdown",
-               "disable_notification": True}
-    return _post_telegram(payload, auto_delete=True, sync_delete=sync_delete)
+        text = text[:3990] + "\n…"
+    ok, data = tg_send_html(text, disable_notification=True, link_preview={"is_disabled": True})
+    if ok and AUTO_DELETE_DELAY > 0:
+        mid = (data.get("result") or {}).get("message_id")
+        if mid:
+            _status_messages.append((mid, time.time()))
+    return ok
+
+
+def cleanup_status_messages(wait: bool = True) -> None:
+    """Delete status messages once each is AUTO_DELETE_DELAY seconds old (sleeps only for the remainder)."""
+    if not _status_messages:
+        return
+    if wait:
+        newest = max(t for _, t in _status_messages)
+        remaining = AUTO_DELETE_DELAY - (time.time() - newest)
+        if remaining > 0:
+            time.sleep(remaining)
+    for mid, _ in _status_messages:
+        ok, _data = tg_api("deleteMessage", {"chat_id": CHAT_ID, "message_id": mid})
+        if ok:
+            logger.info("Auto-deleted status message %d", mid)
+    _status_messages.clear()
+
+
+_TAG_RE = re.compile(r"<(/?)(b|i|code|pre|a)(\s[^>]*)?>")
+
+
+def fix_html_nesting(text: str) -> str:
+    """Make b/i/code/pre/a tags well-nested: drop stray closers, close what is left open."""
+    out: List[str] = []
+    stack: List[Tuple[str, str]] = []
+    pos = 0
+    for m in _TAG_RE.finditer(text):
+        out.append(text[pos:m.start()])
+        pos = m.end()
+        closing, name = m.group(1) == "/", m.group(2)
+        if not closing:
+            out.append(m.group(0))
+            stack.append((name, m.group(0)))
+            continue
+        idx = next((i for i in range(len(stack) - 1, -1, -1) if stack[i][0] == name), None)
+        if idx is None:
+            continue  # stray closing tag
+        reopen = stack[idx + 1:]
+        for n, _ in reversed(reopen):
+            out.append(f"</{n}>")
+        out.append(f"</{name}>")
+        for _, open_tag in reopen:
+            out.append(open_tag)
+        stack = stack[:idx] + reopen
+    out.append(text[pos:])
+    for n, _ in reversed(stack):
+        out.append(f"</{n}>")
+    return "".join(out)
+
+
+def _cut_partial_markup(fragment: str) -> str:
+    """After slicing HTML, remove a half-cut tag ('<b') or entity ('&am') at the end."""
+    lt, gt = fragment.rfind("<"), fragment.rfind(">")
+    if lt > gt:
+        fragment = fragment[:lt]
+    amp, semi = fragment.rfind("&"), fragment.rfind(";")
+    if amp > semi:
+        fragment = fragment[:amp]
+    return fragment
+
 
 def send_telegram(title: str, analysis: str, link: str, source: str = "") -> bool:
     if not BOT_TOKEN or not CHAT_ID:
         return False
     title_clean = strip_markdown(title)
     title_e = escape_html_text(title_clean)
-    analysis_escaped = escape_html_text(analysis)
-    analysis_html = markdown_to_html(analysis_escaped)
     source_e = escape_html_text(source)
-    if not is_safe_url(link):
-        link = "https://unsafe.sh"
-    link_e = html.escape(link, quote=True)
+    link_ok = is_safe_url(link)
+    link_e = html.escape(link, quote=True) if link_ok else ""
+    analysis_html = fix_html_nesting(markdown_to_html(escape_html_text(analysis)))
 
-    # ✅ بدون [اخبار منتخب] — فقط عنوان + منبع + تحلیل + لینک
     def build(analysis_text: str) -> str:
         source_line = f"🌐 <b>منبع:</b> {source_e}\n\n" if source_e else ""
-        return (f"🔹 <b>{title_e}</b>\n\n{source_line}{analysis_text}\n\n🔗 <a href=\"{link_e}\">مطالعه مطلب اصلی</a>")
+        link_line = f"\n\n🔗 <a href=\"{link_e}\">مطالعه مطلب اصلی</a>" if link_ok else ""
+        # ✅ RTL Fix — RLM در ابتدای خطوط فارسی
+        return apply_rtl_marks(f"🔹 <b>{title_e}</b>\n\n{source_line}{analysis_text}{link_line}")
 
     text = build(analysis_html)
     if len(text) > TELEGRAM_MAX_LEN:
-        overflow = len(text) - TELEGRAM_MAX_LEN + 20
-        trimmed = analysis_html[:max(0, len(analysis_html) - overflow)] + "…"
-        text = build(trimmed)
+        budget = TELEGRAM_MAX_LEN - len(build("…")) - 40
+        cut = _cut_partial_markup(analysis_html[:max(0, budget)])
+        text = build(fix_html_nesting(cut) + "…")
 
-    # ✅ RTL Fix — RLM در ابتدای خطوط فارسی
-    text = apply_rtl_marks(text)
+    def build_plain() -> str:
+        head = f"🔹 {title_clean}\n\n" + (f"🌐 منبع: {source}\n\n" if source else "")
+        tail = f"\n\n🔗 {link}" if link_ok else ""
+        room = TELEGRAM_MAX_LEN - len(head) - len(tail) - 5
+        body = strip_markdown(analysis)
+        if len(body) > room:
+            body = body[:max(0, room)] + "…"
+        return apply_rtl_marks(head + body + tail)
 
-    payload = {
-        "chat_id": CHAT_ID,
-        "text": text,
-        "parse_mode": "HTML",
-        "link_preview_options": {
-            "is_disabled": False,
-            "prefer_large_media": True,
-            "show_above_text": False,
-        },
-    }
-    ok = _post_telegram(payload, auto_delete=False)
+    ok, _data = tg_send_html(
+        text,
+        link_preview={"is_disabled": False, "prefer_large_media": True, "show_above_text": False},
+        plain_fallback=build_plain(),
+    )
     if ok:
         logger.info("Telegram message sent.")
     return ok
+
+# ============================================================
+# FEED MANAGEMENT (OPML) — used by Telegram commands and the CLI
+# ============================================================
+
+def _xml_parser() -> "etree.XMLParser":
+    return etree.XMLParser(resolve_entities=False, no_network=True, remove_blank_text=False)
+
+
+def opml_load(path: str = OPML_FILE) -> "etree._ElementTree":
+    if os.path.exists(path):
+        return etree.parse(path, _xml_parser())
+    root = etree.fromstring(
+        b'<?xml version="1.0" encoding="UTF-8"?>\n<opml version="1.0">\n  <head>\n'
+        b'    <title>RSS feeds</title>\n  </head>\n  <body>\n  </body>\n</opml>\n', _xml_parser())
+    return etree.ElementTree(root)
+
+
+def opml_feed_nodes(tree: "etree._ElementTree") -> List["etree._Element"]:
+    return [n for n in tree.getroot().iter("outline") if n.get("xmlUrl")]
+
+
+def opml_save(tree: "etree._ElementTree", path: str = OPML_FILE) -> None:
+    data = etree.tostring(tree, encoding="UTF-8", xml_declaration=True)
+    if not data.endswith(b"\n"):
+        data += b"\n"
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def opml_add(tree: "etree._ElementTree", url: str, title: str, html_url: str = "") -> None:
+    root = tree.getroot()
+    body = root.find("body")
+    if body is None:
+        body = etree.SubElement(root, "body")
+    node = etree.SubElement(body, "outline")
+    node.set("text", title)
+    node.set("title", title)
+    node.set("type", "rss")
+    node.set("xmlUrl", url)
+    if html_url:
+        node.set("htmlUrl", html_url)
+    # keep the file tidy: same indentation as the existing outlines
+    if len(body) > 1:
+        prev = body[-2]
+        node.tail = prev.tail
+        prev.tail = "\n    "
+    else:
+        body.text = "\n    "
+        node.tail = "\n  "
+
+
+def opml_remove(node: "etree._Element") -> None:
+    parent = node.getparent()
+    if parent is None:
+        return
+    if node.getnext() is None:
+        prev = node.getprevious()
+        if prev is not None:
+            prev.tail = node.tail
+    parent.remove(node)
+
+
+def opml_rows() -> List[Dict[str, str]]:
+    tree = opml_load()
+    rows = []
+    for n in opml_feed_nodes(tree):
+        url = n.get("xmlUrl", "")
+        rows.append({"title": (n.get("title") or n.get("text") or url).strip(), "url": url})
+    return rows
+
+
+def resolve_feed(url: str) -> Tuple[Optional[str], str, str, List[Any], str]:
+    """Validate a URL. Returns (feed_url, title, site_url, entries, error).
+    Accepts a feed URL or a normal web page (auto-discovers its RSS/Atom link)."""
+    if not is_safe_url(url):
+        return None, "", "", [], "آدرس نامعتبر یا غیرمجاز است."
+    response = fetch_url(url, FEED_TIMEOUT)
+    if not response:
+        return None, "", "", [], "دانلود آدرس ناموفق بود (timeout / مسدود / 404)."
+    parsed = feedparser.parse(response.content)
+    if parsed.entries or parsed.get("version"):
+        host = urlparse(url).netloc
+        title = clean_html(parsed.feed.get("title", "")) or host
+        site = parsed.feed.get("link") or f"{urlparse(url).scheme}://{host}"
+        return url, title, site, list(parsed.entries), ""
+    for cand in discover_rss_feeds(response.text, url):
+        if normalize_url(cand) == normalize_url(url) or not is_safe_url(cand):
+            continue
+        r2 = fetch_url(cand, FEED_TIMEOUT)
+        if not r2:
+            continue
+        p2 = feedparser.parse(r2.content)
+        if p2.entries or p2.get("version"):
+            host = urlparse(cand).netloc
+            title = clean_html(p2.feed.get("title", "")) or host
+            site = p2.feed.get("link") or f"{urlparse(cand).scheme}://{host}"
+            return cand, title, site, list(p2.entries), ""
+    return None, "", "", [], "هیچ فید RSS/Atom معتبری در این آدرس پیدا نشد."
+
+
+def seed_entries(state: State, entries: List[Any]) -> int:
+    """Mark the feed's current posts as seen so a newly added feed doesn't flood the chat."""
+    n = 0
+    for e in entries:
+        eid = get_entry_id(e)
+        if not eid:
+            continue
+        state.mark_seen(eid, e.get("link", ""), clean_html(e.get("title", "")))
+        n += 1
+    return n
+
+
+def _e(text: Any) -> str:
+    return html.escape(str(text), quote=False)
+
+
+def feed_add(url: str, state: State, include_recent: bool = False) -> Tuple[bool, str]:
+    url = url.strip().strip("<>")
+    tree = opml_load()
+    existing = {normalize_url(n.get("xmlUrl", "")): n for n in opml_feed_nodes(tree)}
+    if normalize_url(url) in existing:
+        return False, f"ℹ️ این فید از قبل در لیست هست:\n{_e(url)}"
+    feed_url, title, site, entries, err = resolve_feed(url)
+    if not feed_url:
+        return False, f"❌ افزودن ناموفق: {_e(err)}\n{_e(url)}"
+    if normalize_url(feed_url) in existing:
+        return False, f"ℹ️ این فید از قبل در لیست هست:\n{_e(feed_url)}"
+    opml_add(tree, feed_url, title, site)
+    opml_save(tree)
+    if include_recent or not SEED_NEW_FEEDS:
+        note = f"مطالب ۷ روز اخیر ({len(entries)} مطلب) در همین اجرا بررسی می‌شوند."
+    else:
+        seeded = seed_entries(state, entries)
+        note = f"{seeded} مطلب موجود به‌عنوان دیده‌شده ثبت شد؛ فقط مطالب جدید ارسال می‌شود."
+    shown = f"\n(آدرس فید: {_e(feed_url)})" if normalize_url(feed_url) != normalize_url(url) else ""
+    return True, f"✅ فید اضافه شد\n<b>{_e(title)}</b>\n{_e(feed_url)}{shown}\n{note}"
+
+
+def feed_remove(target: str, state: State) -> Tuple[bool, str]:
+    target = target.strip().strip("<>")
+    if not target:
+        return False, "استفاده: /remove شماره | آدرس | بخشی از نام"
+    tree = opml_load()
+    nodes = opml_feed_nodes(tree)
+    matches: List[Tuple[int, "etree._Element"]] = []
+    if target.isdigit():
+        idx = int(target)
+        if not 1 <= idx <= len(nodes):
+            return False, f"❌ شماره باید بین 1 و {len(nodes)} باشد."
+        matches = [(idx, nodes[idx - 1])]
+    else:
+        if target.lower().startswith("http"):
+            nt = normalize_url(target)
+            matches = [(i + 1, n) for i, n in enumerate(nodes) if normalize_url(n.get("xmlUrl", "")) == nt]
+        if not matches:
+            tl = target.lower()
+            matches = [(i + 1, n) for i, n in enumerate(nodes)
+                       if tl in f'{n.get("xmlUrl", "")} {n.get("title") or n.get("text") or ""}'.lower()]
+    if not matches:
+        return False, f"❌ فیدی با این مشخصات پیدا نشد: {_e(target)}"
+    if len(matches) > 1:
+        lines = [f"{i}. {_e(n.get('title') or n.get('text') or '')}\n{_e(n.get('xmlUrl'))}" for i, n in matches[:10]]
+        return False, ("⚠️ چند فید پیدا شد، با شماره یا آدرس دقیق حذف کن:\n\n" + "\n".join(lines))
+    idx, node = matches[0]
+    url = node.get("xmlUrl", "")
+    title = node.get("title") or node.get("text") or url
+    opml_remove(node)
+    opml_save(tree)
+    state.etags.pop(url, None)
+    state.feed_health.pop(url, None)
+    return True, f"🗑 حذف شد: <b>{_e(title)}</b>\n{_e(url)}"
+
+
+def format_feed_list(state: State) -> List[str]:
+    rows = opml_rows()
+    if not rows:
+        return ["لیست فیدها خالی است. با /add اضافه کن."]
+    pages: List[str] = []
+    current = f"📚 <b>فیدها ({len(rows)})</b>\n\n"
+    for i, r in enumerate(rows, start=1):
+        fails = (state.feed_health.get(r["url"]) or {}).get("fails", 0)
+        warn = f" ⚠️ {fails} اجرای ناموفق" if fails >= HEALTH_WARN_AFTER_FAILS else ""
+        block = f"{i}. {_e(r['title'])}{warn}\n{_e(r['url'])}\n\n"
+        if len(current) + len(block) > 3600:
+            pages.append(current.rstrip())
+            current = ""
+        current += block
+    if current.strip():
+        pages.append(current.rstrip())
+    return pages
+
+
+def export_feeds(fmt: str = "opml") -> Tuple[str, bytes]:
+    if fmt == "txt":
+        text = "\n".join(r["url"] for r in opml_rows()) + "\n"
+        return "feeds.txt", text.encode("utf-8")
+    if os.path.exists(OPML_FILE):
+        with open(OPML_FILE, "rb") as f:
+            return "feeds.opml", f.read()
+    tree = opml_load()
+    return "feeds.opml", etree.tostring(tree, encoding="UTF-8", xml_declaration=True)
+
+# ============================================================
+# TELEGRAM COMMANDS  (polled with getUpdates at the start of each run)
+# ============================================================
+
+HELP_TEXT = (
+    "🛠 <b>دستورات مدیریت فید</b>\n\n"
+    "/list - نمایش همه فیدها (شماره‌دار)\n"
+    "/add &lt;url&gt; - افزودن فید (آدرس سایت هم قبول است). فقط مطالب جدید ارسال می‌شود\n"
+    "/add &lt;url&gt; all - افزودن همراه با مطالب ۷ روز اخیر\n"
+    "/remove &lt;شماره | آدرس | بخشی از نام&gt; - حذف فید\n"
+    "/export - دریافت فایل OPML\n"
+    "/export txt - دریافت لیست آدرس‌ها\n\n"
+    "ℹ️ دستورها هنگام اجرای بعدی ربات اعمال می‌شوند. بعد از هر حذف شماره‌ها تغییر می‌کنند؛ "
+    "برای حذف مطمئن از آدرس استفاده کن."
+)
+
+
+def is_authorized(msg: Dict[str, Any]) -> bool:
+    chat = msg.get("chat") or {}
+    if CHAT_ID.startswith("@"):
+        same_chat = (chat.get("username") or "").lower() == CHAT_ID[1:].lower()
+    else:
+        same_chat = str(chat.get("id")) == CHAT_ID
+    if not same_chat:
+        return False
+    if ADMIN_USER_IDS:
+        return (msg.get("from") or {}).get("id") in ADMIN_USER_IDS
+    return True
+
+
+def _reply(text: str) -> None:
+    tg_send_html(text, link_preview={"is_disabled": True})
+
+
+def handle_command(text: str, state: State) -> bool:
+    """Run one /command. Returns True if it was one of ours."""
+    parts = text.split(None, 1)
+    cmd = parts[0].lower().split("@")[0]
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    if cmd in ("/start", "/help"):
+        _reply(HELP_TEXT)
+    elif cmd == "/list":
+        for page in format_feed_list(state):
+            _reply(page)
+    elif cmd == "/add":
+        tokens = arg.split()
+        if not tokens:
+            _reply("استفاده: /add آدرس_فید\nمثال: /add https://example.com/feed.xml")
+            return True
+        include_all = any(t.lower() in ("all", "--all") for t in tokens[1:])
+        ok, msg = feed_add(tokens[0], state, include_recent=include_all)
+        logger.info("[CMD] /add %s -> %s", tokens[0], "ok" if ok else "failed")
+        _reply(msg)
+    elif cmd in ("/remove", "/delete", "/del", "/rm"):
+        ok, msg = feed_remove(arg, state)
+        logger.info("[CMD] /remove %s -> %s", arg, "ok" if ok else "failed")
+        _reply(msg)
+    elif cmd == "/export":
+        fmt = (arg.split() or ["opml"])[0].lower()
+        fmt = "txt" if fmt == "txt" else "opml"
+        name, data = export_feeds(fmt)
+        ok, _ = tg_api("sendDocument", {"chat_id": CHAT_ID, "caption": f"{len(opml_rows())} feeds"},
+                       files={"document": (name, data)})
+        if not ok:
+            _reply("❌ ارسال فایل ناموفق بود.")
+    else:
+        return False
+    return True
+
+
+def process_telegram_commands(state: State) -> int:
+    """Handle pending /commands from CHAT_ID. Returns how many were executed."""
+    if not BOT_TOKEN or not CHAT_ID:
+        return 0
+    handled = 0
+    for _ in range(5):  # up to 500 updates per run
+        payload: Dict[str, Any] = {"timeout": 0, "limit": 100, "allowed_updates": ["message", "channel_post"]}
+        if state.tg_offset:
+            payload["offset"] = state.tg_offset + 1
+        ok, data = tg_api("getUpdates", payload)
+        if not ok:
+            if "webhook" in str(data.get("description", "")).lower():
+                logger.warning("Commands disabled: a webhook is set on this bot (use deleteWebhook).")
+            return handled
+        updates = data.get("result") or []
+        if not updates:
+            break
+        for upd in updates:
+            state.tg_offset = max(state.tg_offset, int(upd.get("update_id", 0)))
+            msg = upd.get("message") or upd.get("channel_post")
+            if not msg:
+                continue
+            text = (msg.get("text") or "").strip()
+            if not text.startswith("/"):
+                continue
+            if not is_authorized(msg):
+                logger.info("[CMD] ignored command from unauthorized chat/user")
+                continue
+            try:
+                if handle_command(text, state):
+                    handled += 1
+            except Exception as e:
+                logger.exception("[CMD] failed: %s", e)
+                _reply("❌ خطا در اجرای دستور: " + _e(str(e)[:200]))
+        if len(updates) < 100:
+            break
+    return handled
 
 # ============================================================
 # SMART URL VARIANTS
@@ -700,36 +1229,34 @@ def filter_entries_by_date(entries: List[Any], max_undated: int = MAX_UNDATED_EN
         undated = undated[:max_undated]
     return dated + undated
 
-def try_fetch_feed_url(url: str, etags: Dict) -> Tuple[List[Any], bool]:
-    parsed = urlparse(url)
-    hostname = parsed.netloc.split(":")[0]
-    if not check_dns(hostname):
-        return [], False
+FEED_OK, FEED_NOT_MODIFIED, FEED_EMPTY, FEED_FAILED = "ok", "not_modified", "empty", "failed"
 
-    etag_data = etags.get(url, {})
-    extra_headers = {}
+
+def try_fetch_feed_url(url: str, etags: Dict) -> Tuple[List[Any], str]:
+    """Returns (entries, status) — status is one of FEED_OK / FEED_NOT_MODIFIED / FEED_EMPTY / FEED_FAILED.
+    (v10 returned ([], False) for both '304' and 'failed', which made every failed feed look successful
+    and meant URL variants were never tried.)"""
+    etag_data = etags.get(url) or {}
+    extra_headers: Dict[str, str] = {}
     if etag_data.get("etag"):
         extra_headers["If-None-Match"] = etag_data["etag"]
     if etag_data.get("last_modified"):
         extra_headers["If-Modified-Since"] = etag_data["last_modified"]
 
-    response = fetch_url(url, FEED_TIMEOUT,
-                        extra_headers=extra_headers if extra_headers else None,
-                        allow_304=True)
-
+    response = fetch_url(url, FEED_TIMEOUT, extra_headers=extra_headers or None, allow_304=True)
     if not response:
-        return [], False
+        return [], FEED_FAILED
 
     if response.status_code == 304:
         logger.info("  [FEED] 304 Not Modified: %s", url)
         if url in etags:
             etags[url]["last_fetch"] = time.time()
-        return [], False
+        return [], FEED_NOT_MODIFIED
 
-    if response.status_code == 200:
-        new_etag = response.headers.get("ETag")
-        new_lm = response.headers.get("Last-Modified")
-        etags[url] = {"etag": new_etag, "last_modified": new_lm, "last_fetch": time.time()}
+    def remember_etag() -> None:
+        etags[url] = {"etag": response.headers.get("ETag"),
+                      "last_modified": response.headers.get("Last-Modified"),
+                      "last_fetch": time.time()}
 
     ct = response.headers.get("content-type", "").lower()
     is_html = "text/html" in ct or "application/xhtml" in ct
@@ -740,16 +1267,18 @@ def try_fetch_feed_url(url: str, etags: Dict) -> Tuple[List[Any], bool]:
         entries = filter_entries_by_date(parsed_feed.entries[:POSTS_PER_FEED], max_undated)
         logger.info("  [FEED] ✅ feedparser: %d entries (%s): %s",
                     len(entries), "HTML" if is_html else "XML", url)
-        return entries, True
+        remember_etag()
+        return entries, FEED_OK
 
     content_preview = response.text[:500].strip()
     is_xml = any(tag in content_preview.lower() for tag in ["<?xml", "<rss", "<feed", "<channel", "<entry"])
     if is_xml:
-        return [], False
+        remember_etag()
+        return [], FEED_EMPTY   # valid feed that simply has no items right now
 
     discovered = discover_rss_feeds(response.text, url)
     for rss_url in discovered:
-        if normalize_url(rss_url) == normalize_url(url):
+        if normalize_url(rss_url) == normalize_url(url) or not is_safe_url(rss_url):
             continue
         rss_response = fetch_url(rss_url, FEED_TIMEOUT, allow_304=True)
         if rss_response and rss_response.status_code == 200:
@@ -758,40 +1287,37 @@ def try_fetch_feed_url(url: str, etags: Dict) -> Tuple[List[Any], bool]:
                 logger.info("  [DISCOVERY] ✅ Found RSS: %s", rss_url)
                 entries = filter_entries_by_date(rss_parsed.entries[:POSTS_PER_FEED],
                                                  MAX_UNDATED_ENTRIES_PER_FEED)
-                return entries, True
+                return entries, FEED_OK
 
     scraped = scrape_site_articles(response.text, url)
     if scraped:
-        entries = filter_entries_by_date(scraped[:POSTS_PER_FEED],
-                                         MAX_UNDATED_ENTRIES_HTML_FEED)
-        return entries, True
+        entries = filter_entries_by_date(scraped[:POSTS_PER_FEED], MAX_UNDATED_ENTRIES_HTML_FEED)
+        return entries, FEED_OK
 
-    return [], False
+    return [], FEED_FAILED
 
-def fetch_single_feed(feed: Any, etags: Dict) -> Tuple[List[Any], bool]:
+
+def fetch_single_feed(feed: Any, etags: Dict, health: Dict) -> Tuple[List[Any], str]:
     feed_url = feed.get("url") if isinstance(feed, dict) else getattr(feed, "url", None)
     if not feed_url or not is_safe_url(feed_url):
-        return [], False
+        return [], FEED_FAILED
     try:
-        for attempt in range(2):
-            entries, changed = try_fetch_feed_url(feed_url, etags)
-            if entries:
-                return entries[:POSTS_PER_FEED], True
-            if attempt == 0 and not changed:
-                return [], True
-            elif attempt == 0:
-                logger.info("  [FEED] Retry in 2s: %s", feed_url)
-                time.sleep(2)
-        variants = generate_url_variants(feed_url)
-        for variant_url in variants:
-            entries, _ = try_fetch_feed_url(variant_url, etags)
-            if entries:
-                logger.info("  [FEED] ✅ Variant: %s", variant_url)
-                return entries[:POSTS_PER_FEED], True
-        return [], False
+        entries, status = try_fetch_feed_url(feed_url, etags)
+        if status == FEED_FAILED:
+            logger.info("  [FEED] Retry in 2s: %s", feed_url)
+            time.sleep(2)
+            entries, status = try_fetch_feed_url(feed_url, etags)
+        if status == FEED_FAILED and (health.get(feed_url) or {}).get("fails", 0) < VARIANT_SKIP_AFTER_FAILS:
+            for variant_url in generate_url_variants(feed_url):
+                v_entries, v_status = try_fetch_feed_url(variant_url, etags)
+                if v_status in (FEED_OK, FEED_NOT_MODIFIED):
+                    logger.info("  [FEED] ✅ Variant: %s", variant_url)
+                    return v_entries[:POSTS_PER_FEED], v_status
+        return entries[:POSTS_PER_FEED], status
     except Exception as e:
         logger.warning("Feed error %s: %s", feed_url, e)
-        return [], False
+        return [], FEED_FAILED
+
 
 def fetch_raw_html(url: str) -> Optional[str]:
     if not url or not is_safe_url(url):
@@ -1224,12 +1750,32 @@ def process_entry(entry: Any, index: int, total: int) -> Dict[str, str]:
     title_fa, analysis = result
     final_title = title_fa if title_fa else title
 
-    # ✅ بدون category — [اخبار منتخب] حذف شد
     success = send_telegram(title=final_title, analysis=analysis, link=link, source=source)
     if not success:
         logger.info("  [RESULT] Telegram failed.")
         return {"status": "retry"}
     return {"status": "sent"}
+
+# ============================================================
+# PENDING QUEUE (deferred / failed entries survive until the next run)
+# ============================================================
+
+def serialize_entry(entry_id: str, entry: Any) -> Dict[str, Any]:
+    p = entry.get("published_parsed") or entry.get("updated_parsed")
+    return {
+        "id": entry_id,
+        "title": clean_html(entry.get("title", "")),
+        "link": entry.get("link", ""),
+        "summary": str(entry.get("summary") or entry.get("description") or "")[:3000],
+        "pub": [int(x) for x in list(p)[:6]] if p else None,
+    }
+
+
+def deserialize_entry(d: Dict[str, Any]) -> Dict[str, Any]:
+    pub = tuple(d["pub"]) if d.get("pub") else None
+    return {"id": d.get("id"), "title": d.get("title", ""), "link": d.get("link", ""),
+            "summary": d.get("summary", ""), "description": "",
+            "published_parsed": pub, "updated_parsed": None}
 
 # ============================================================
 # MAIN
@@ -1243,18 +1789,36 @@ def main() -> None:
     models_cooldown_run.clear()
 
     logger.info("=" * 70)
-    logger.info("RSS SECURITY NEWS BOT (FINAL EDITION v10)")
+    logger.info("RSS SECURITY NEWS BOT (v11)")
     logger.info("=" * 70)
     logger.info("BOT_TOKEN: %s", "OK" if BOT_TOKEN else "MISSING")
     logger.info("GROQ_API_KEY: %s", "OK" if GROQ_API_KEY else "MISSING")
     logger.info("GEMINI_API_KEY: %s", "OK" if GEMINI_API_KEY else "MISSING")
+
+    try:
+        state = State.load()
+    except StateCorrupt as e:
+        logger.error("%s — aborting to avoid re-sending old articles.", e)
+        tg_send_html("❌ " + _e(str(e)) + "\nاجرا برای جلوگیری از ارسال تکراری متوقف شد.")
+        return
+    state.cleanup()
+
+    # 1) Telegram commands (/add /remove /list /export) — before fetching, so new feeds count immediately
+    if BOT_TOKEN and CHAT_ID:
+        try:
+            n_cmd = process_telegram_commands(state)
+            if n_cmd:
+                logger.info("Telegram commands handled: %d", n_cmd)
+        except Exception as e:
+            logger.exception("Command processing failed: %s", e)
+        state.save()  # persist offset + changes right away so a crash can't replay commands
 
     if not gemini_client and not groq_client:
         logger.error("No AI provider configured.")
         return
 
     if not os.path.exists(OPML_FILE):
-        logger.error("feeds.opml not found.")
+        logger.error("%s not found.", OPML_FILE)
         return
 
     try:
@@ -1265,38 +1829,57 @@ def main() -> None:
         logger.error("OPML error: %s", e)
         return
 
-    feeds = parsed.feeds
+    feeds: List[Any] = []
+    _seen_feed_urls: Set[str] = set()
+    for feed in parsed.feeds:
+        u = feed.get("url") if isinstance(feed, dict) else getattr(feed, "url", None)
+        if not u or normalize_url(u) in _seen_feed_urls:
+            continue
+        _seen_feed_urls.add(normalize_url(u))
+        feeds.append(feed)
     logger.info("Feeds loaded: %d", len(feeds))
 
-    seen, retry_counts, seen_urls, seen_titles, etags = load_state()
-    seen, retry_counts, seen_urls, seen_titles, etags = cleanup_state(
-        seen, retry_counts, seen_urls, seen_titles, etags
-    )
-    logger.info("State: %d IDs | %d URLs | %d titles | %d etags | %d retries",
-                len(seen), len(seen_urls), len(seen_titles), len(etags), len(retry_counts))
+    logger.info("State: %d IDs | %d URLs | %d titles | %d etags | %d retries | %d pending",
+                len(state.seen), len(state.seen_urls), len(state.seen_titles),
+                len(state.etags), len(state.retries), len(state.pending))
 
-    all_entries: List[Any] = []
+    fetched: List[Any] = []
     successful_feeds = 0
     failed_urls: List[str] = []
+    now_ts = time.time()
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = {executor.submit(fetch_single_feed, feed, etags): feed for feed in feeds}
+        futures = {executor.submit(fetch_single_feed, feed, state.etags, state.feed_health): feed
+                   for feed in feeds}
         for future in as_completed(futures):
+            feed = futures[future]
+            feed_url = feed.get("url") if isinstance(feed, dict) else getattr(feed, "url", None)
             try:
-                entries, success = future.result()
-                feed_url = futures[future].get("url") if isinstance(futures[future], dict) else getattr(futures[future], "url", None)
-                if success:
-                    successful_feeds += 1
-                    all_entries.extend(entries)
-                else:
-                    if feed_url:
-                        failed_urls.append(feed_url)
+                entries, status = future.result()
             except Exception as e:
                 logger.error("Feed worker error: %s", e)
+                entries, status = [], FEED_FAILED
+            health = state.feed_health.setdefault(feed_url, {"fails": 0, "last_ok": 0})
+            if status == FEED_FAILED:
+                health["fails"] = int(health.get("fails", 0)) + 1
+                failed_urls.append(feed_url)
+            else:
+                successful_feeds += 1
+                health["fails"] = 0
+                health["last_ok"] = int(now_ts)
+                fetched.extend(entries)
+    # forget health records of feeds that are no longer in the OPML
+    for url in [u for u in state.feed_health if normalize_url(u) not in _seen_feed_urls]:
+        state.feed_health.pop(url, None)
 
     fetch_time = round(time.time() - start, 1)
     logger.info("Successful feeds: %d/%d (fetch: %ss)", successful_feeds, len(feeds), fetch_time)
-    logger.info("Downloaded entries: %d", len(all_entries))
+    logger.info("Downloaded entries: %d", len(fetched))
+
+    # entries kept from previous runs (deferred by the per-run cap, or failed and waiting for a retry)
+    pending_entries = [deserialize_entry(d) for d in state.pending.values()]
+    pending_count = len(pending_entries)
+    all_entries: List[Any] = pending_entries + fetched
 
     candidates: List[Tuple[str, Any]] = []
     current_ids: Set[str] = set()
@@ -1308,7 +1891,7 @@ def main() -> None:
         entry_id = get_entry_id(entry)
         if not entry_id:
             continue
-        if entry_id in seen:
+        if entry_id in state.seen:
             skipped_seen += 1
             continue
         if entry_id in current_ids:
@@ -1317,48 +1900,73 @@ def main() -> None:
         link = entry.get("link", "")
         norm_link = normalize_url(link) if link else ""
         if norm_link:
-            if norm_link in seen_urls or norm_link in current_urls:
+            if norm_link in state.seen_urls or norm_link in current_urls:
                 skipped_duplicate += 1
                 continue
             current_urls.add(norm_link)
         title = clean_html(entry.get("title", ""))
-        title_hash = hashlib.sha256(title.lower().strip().encode("utf-8")).hexdigest() if title else ""
+        title_hash = title_hash_of(title)
         if title_hash:
-            if title_hash in seen_titles or title_hash in current_titles:
+            if title_hash in state.seen_titles or title_hash in current_titles:
                 skipped_duplicate += 1
                 continue
             current_titles.add(title_hash)
         if not is_recent(entry):
             skipped_old += 1
-            seen[entry_id] = time.time()
-            retry_counts.pop(entry_id, None)
+            state.seen[entry_id] = time.time()
+            state.retries.pop(entry_id, None)
             continue
         current_ids.add(entry_id)
         candidates.append((entry_id, entry))
 
     logger.info("Candidates: %d | Seen: %d | Old: %d | Dup: %d", len(candidates), skipped_seen, skipped_old, skipped_duplicate)
 
-    failed_str = "\n".join(failed_urls) if failed_urls else "None"
-    status_msg = (
-        f"📥 *RSS دریافت شد* ({fetch_time}s)\n\n"
-        f"▫️ فیدهای موفق: {successful_feeds}/{len(feeds)}\n"
-        f"▫️ مطالب جدید: {len(candidates)}\n"
-        f"▫️ قدیمی: {skipped_old}\n"
-        f"▫️ تکراری: {skipped_seen + skipped_duplicate}\n\n"
-        f"❌ *ناموفق:*\n{failed_str}"
-    )
-    send_status_message(status_msg)
-
     candidates.sort(key=lambda pair: entry_sort_key(pair[1]), reverse=True)
     deferred = candidates[MAX_ENTRIES_PER_RUN:]
     candidates = candidates[:MAX_ENTRIES_PER_RUN]
+    queue = candidates + deferred       # everything not resolved by the end of the run goes to `pending`
+    resolved: Set[str] = set()
+
+    def flush() -> None:
+        state.pending = {eid: serialize_entry(eid, e) for eid, e in queue if eid not in resolved}
+        state.save()
+
+    flush()  # crash-safe: from now on nothing that was downloaded can be lost
+
+    failed_str = "\n".join(_e(u) for u in failed_urls[:15]) if failed_urls else "None"
+    if len(failed_urls) > 15:
+        failed_str += f"\n… +{len(failed_urls) - 15}"
+    chronic = [u for u, h in state.feed_health.items() if int(h.get("fails", 0)) >= HEALTH_WARN_AFTER_FAILS]
+    chronic_str = ""
+    if chronic:
+        chronic_str = (f"\n\n⚠️ <b>فیدهای مشکل‌دار (بیش از {HEALTH_WARN_AFTER_FAILS} اجرا):</b>\n"
+                       + "\n".join(_e(u) for u in chronic[:10]) + "\nبا /remove حذف کن.")
+    status_msg = (
+        f"📥 <b>RSS دریافت شد</b> ({fetch_time}s)\n\n"
+        f"▫️ فیدهای موفق: {successful_feeds}/{len(feeds)}\n"
+        f"▫️ مطالب جدید: {len(candidates)} (+{len(deferred)} در صف)\n"
+        f"▫️ از اجرای قبل: {pending_count}\n"
+        f"▫️ قدیمی: {skipped_old}\n"
+        f"▫️ تکراری: {skipped_seen + skipped_duplicate}\n\n"
+        f"❌ <b>ناموفق:</b>\n{failed_str}{chronic_str}"
+    )
+    send_status_message(status_msg)
 
     sent = rejected = failed = 0
-    successfully_processed: Set[str] = set()
-    new_urls: Set[str] = set()
-    new_titles: Set[str] = set()
     total = len(candidates)
-    now = time.time()
+
+    def resolve(entry_id: str, entry: Any) -> None:
+        state.mark_seen(entry_id, entry.get("link", ""), clean_html(entry.get("title", "")))
+        state.retries.pop(entry_id, None)
+        resolved.add(entry_id)
+
+    def register_failure(entry_id: str, entry: Any) -> None:
+        count = state.retries.get(entry_id, 0) + 1
+        if count >= MAX_RETRIES:
+            logger.warning("Giving up on %s after %d attempts", entry_id, count)
+            resolve(entry_id, entry)
+        else:
+            state.retries[entry_id] = count
 
     for index, (entry_id, entry) in enumerate(candidates, start=1):
         try:
@@ -1369,77 +1977,102 @@ def main() -> None:
                     sent += 1
                 else:
                     rejected += 1
-                successfully_processed.add(entry_id)
-                retry_counts.pop(entry_id, None)
-                link = entry.get("link", "")
-                norm_link = normalize_url(link) if link else ""
-                if norm_link:
-                    new_urls.add(norm_link)
-                title = clean_html(entry.get("title", ""))
-                title_hash = hashlib.sha256(title.lower().strip().encode("utf-8")).hexdigest() if title else ""
-                if title_hash:
-                    new_titles.add(title_hash)
+                resolve(entry_id, entry)
             else:
                 failed += 1
-                count = retry_counts.get(entry_id, 0) + 1
-                if count >= MAX_RETRIES:
-                    successfully_processed.add(entry_id)
-                    retry_counts.pop(entry_id, None)
-                else:
-                    retry_counts[entry_id] = count
+                register_failure(entry_id, entry)
         except NoModelsAvailable:
-            logger.error("All providers unavailable — aborting.")
+            logger.error("All providers unavailable — aborting (remaining entries stay queued).")
             break
         except Exception as e:
             logger.error("[FATAL] %s", e)
             failed += 1
-            successfully_processed.add(entry_id)
-            retry_counts.pop(entry_id, None)
+            register_failure(entry_id, entry)
 
         if index % 10 == 0:
-            for item in successfully_processed:
-                seen[item] = now
-            for url in new_urls:
-                seen_urls[url] = now
-            for th in new_titles:
-                seen_titles[th] = now
-            save_state(seen, retry_counts, seen_urls, seen_titles, etags)
+            flush()
 
-        time.sleep(GEMINI_DELAY)
+        if index < total:
+            time.sleep(GEMINI_DELAY)
 
-    for item in successfully_processed:
-        seen[item] = time.time()
-    for url in new_urls:
-        seen_urls[url] = time.time()
-    for th in new_titles:
-        seen_titles[th] = time.time()
-    save_state(seen, retry_counts, seen_urls, seen_titles, etags)
+    flush()
 
-    cooling = [key for key in model_error_state if should_skip_model(key)]
     elapsed = round(time.time() - start, 1)
-
     logger.info("=" * 70)
     logger.info("Finished in %ss | Sent: %d | Rejected: %d | Failed: %d", elapsed, sent, rejected, failed)
     logger.info("Model usage: %s", model_usage)
     logger.info("Cooldown models (this run): %s", models_cooldown_run)
-    logger.info("Deferred: %d | State: %d IDs | %d etags", len(deferred), len(seen), len(etags))
+    logger.info("Queued for next run: %d | State: %d IDs | %d etags", len(state.pending), len(state.seen), len(state.etags))
     logger.info("=" * 70)
 
     # ✅ آمار مدل‌ها برای پیام پایان
-    usage_lines = "\n".join(f"  • {k} ({v}x)" for k, v in model_usage.items()) if model_usage else "  None"
-    cooldown_lines = "\n".join(f"  • {k}" for k in sorted(models_cooldown_run)) if models_cooldown_run else "  None"
+    usage_lines = "\n".join(f"  • {_e(k)} ({v}x)" for k, v in model_usage.items()) if model_usage else "  None"
+    cooldown_lines = "\n".join(f"  • {_e(k)}" for k in sorted(models_cooldown_run)) if models_cooldown_run else "  None"
 
     finish_msg = (
-        f"✅ *پایان*\n\n"
+        f"✅ <b>پایان</b>\n\n"
         f"▫️ زمان: {elapsed}s\n"
         f"▫️ بررسی‌شده: {total}\n"
         f"▫️ ارسال: {sent}\n"
         f"▫️ رد: {rejected}\n"
-        f"▫️ ناموفق: {failed}\n\n"
-        f"🤖 *مدل‌های AI استفاده‌شده:*\n{usage_lines}\n\n"
-        f"❄️ *مدل‌های cooldown:*\n{cooldown_lines}"
+        f"▫️ ناموفق: {failed}\n"
+        f"▫️ در صف اجرای بعد: {len(state.pending)}\n\n"
+        f"🤖 <b>مدل‌های AI استفاده‌شده:</b>\n{usage_lines}\n\n"
+        f"❄️ <b>مدل‌های cooldown:</b>\n{cooldown_lines}"
     )
-    send_status_message(finish_msg, sync_delete=True)
+    send_status_message(finish_msg)
+    cleanup_status_messages(wait=True)
+
+# ============================================================
+# COMMAND LINE  (python script.py [run|list|add|remove|export])
+# ============================================================
+
+def cli(argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(prog="script.py", description="RSS → Telegram bot")
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("run", help="fetch feeds and send new articles (default)")
+    sub.add_parser("list", help="list feeds")
+    p_add = sub.add_parser("add", help="add a feed (feed URL or website URL)")
+    p_add.add_argument("url")
+    p_add.add_argument("--all", action="store_true", help="also process posts of the last MAX_AGE_DAYS days")
+    p_rm = sub.add_parser("remove", help="remove a feed by number, URL or part of its name")
+    p_rm.add_argument("target")
+    p_ex = sub.add_parser("export", help="export the feed list")
+    p_ex.add_argument("--format", choices=["opml", "txt"], default="opml")
+    p_ex.add_argument("-o", "--output", help="output file (default: stdout)")
+    args = parser.parse_args(argv)
+
+    if args.cmd in (None, "run"):
+        main()
+        return 0
+
+    if args.cmd == "list":
+        for i, r in enumerate(opml_rows(), start=1):
+            print(f"{i:>3}. {r['title']}\n     {r['url']}")
+        return 0
+
+    if args.cmd == "export":
+        name, data = export_feeds(args.format)
+        if args.output:
+            with open(args.output, "wb") as f:
+                f.write(data)
+            print(f"Wrote {args.output} ({len(data)} bytes)")
+        else:
+            sys.stdout.write(data.decode("utf-8"))
+        return 0
+
+    try:
+        state = State.load()
+    except StateCorrupt as e:
+        print(f"State error: {e}", file=sys.stderr)
+        return 1
+    if args.cmd == "add":
+        ok, msg = feed_add(args.url, state, include_recent=args.all)
+    else:
+        ok, msg = feed_remove(args.target, state)
+    state.save()
+    print(_strip_tags(msg))
+    return 0 if ok else 1
 
 # ============================================================
 # ENTRY POINT
@@ -1447,10 +2080,10 @@ def main() -> None:
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(cli(sys.argv[1:]))
     except KeyboardInterrupt:
         logger.warning("Interrupted.")
     except Exception as e:
         logger.exception("FATAL: %s", e)
-        send_status_message("❌ خطای Fatal:\n" + str(e)[:500])
+        tg_send_html("❌ خطای Fatal:\n" + _e(str(e)[:500]))
         raise
