@@ -113,5 +113,6 @@
     <outline text="dblp: new volumes for streams/conf/sp" title="dblp: new volumes for streams/conf/sp" type="rss" xmlUrl="https://dblp.org/feed/streams/conf/sp.rss" htmlUrl="https://dblp.org" rssfr-numPosts="0" rssfr-favicon="https://icons.feedercdn.com/dblp.org" rssfr-useNotifications="0" rssfr-updateInterval=""/>
     <outline text="dblp: new volumes for streams/conf/uss" title="dblp: new volumes for streams/conf/uss" type="rss" xmlUrl="https://dblp.org/feed/streams/conf/uss.rss" htmlUrl="https://dblp.org" rssfr-numPosts="0" rssfr-favicon="https://icons.feedercdn.com/dblp.org" rssfr-useNotifications="0" rssfr-updateInterval=""/>
     <outline text="All Content from Business Insider" title="All Content from Business Insider" type="rss" xmlUrl="https://feeds.businessinsider.com/custom/all" htmlUrl="https://www.businessinsider.com"/>
+    <outline text="Hacker News: Newest" title="Hacker News: Newest" type="rss" xmlUrl="https://hnrss.kakwalab.ovh/newest?points=300&amp;count=100" htmlUrl="https://news.ycombinator.com/newest"/>
   </body>
 </opml>
