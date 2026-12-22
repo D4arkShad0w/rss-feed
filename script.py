@@ -1,7 +1,18 @@
 """
-RSS Security News Bot - v11
-===========================
+RSS Security News Bot - v11.1
+=============================
 Based on v10 (Persian prompts, filters, RTL fix, model fail-over are unchanged).
+
+What's new in v11.1
+-------------------
+* Fetching is a superset of v10 again: requests -> curl_cffi (chrome, chrome120, safari,
+  edge, firefox ...) -> verify=False -> optional FETCH_FALLBACK_TEMPLATE proxy. WAF block
+  pages served with HTTP 200 are detected and retried. The last HTTP status is logged.
+* /import  (send an OPML / txt file with caption /import, reply to a file, or /import <url>)
+  and  python script.py import <file>.   Add "all" to also process recent posts.
+* Built-in default feeds (hnrss.kakwalab.ovh and Business Insider) are added once
+  automatically; disable with DEFAULT_FEEDS_ENABLED=0.
+* /diag <url>  shows what the runner really receives from a URL.
 
 What's new in v11
 -----------------
@@ -32,10 +43,11 @@ import threading
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import urlparse, urljoin
+from urllib.parse import quote, urlparse, urljoin
 
 import feedparser
 import listparser
@@ -134,6 +146,26 @@ HEALTH_WARN_AFTER_FAILS = 5           # warn in the status message after this ma
 
 AUTO_DELETE_DELAY = _env_int("AUTO_DELETE_DELAY", 120)   # 0 = keep status messages
 SEED_NEW_FEEDS = os.getenv("SEED_NEW_FEEDS", "1").strip() != "0"
+
+# Time budget (seconds) for ONE fetch_url() call, all fallback methods together.
+FETCH_BUDGET = _env_int("FETCH_BUDGET", 60)
+QUICK_FETCH_BUDGET = 20               # used for URL variants / discovery / import seeding
+# Optional last resort for sites that block GitHub's IPs completely (Cloudflare "managed challenge").
+# A URL template containing {url} (or {quoted_url}) of a fetch-proxy you trust, e.g.
+#   FETCH_FALLBACK_TEMPLATE="https://your-proxy.example/raw?url={quoted_url}"
+# Empty (default) = never send feed URLs to a third party.
+FETCH_FALLBACK_TEMPLATE = os.getenv("FETCH_FALLBACK_TEMPLATE", "").strip()
+
+MAX_IMPORT_FEEDS = _env_int("MAX_IMPORT_FEEDS", 1000)
+IMPORT_SEED_BUDGET = 150              # seconds spent downloading feeds to "seed" an import
+
+# Feeds that are added once to feeds.opml (if missing). After that you can /remove them freely:
+# the bot remembers it already added them and will not add them again.
+DEFAULT_FEEDS_ENABLED = os.getenv("DEFAULT_FEEDS_ENABLED", "1").strip() != "0"
+DEFAULT_FEEDS: List[str] = [
+    "https://hnrss.kakwalab.ovh/newest?points=300&count=100",
+    "https://feeds.businessinsider.com/custom/all",
+]
 
 # ✅ RTL Fix
 RLM = "\u200f"  # Right-to-Left Mark
@@ -294,9 +326,12 @@ def build_session() -> requests.Session:
         "Accept-Language": "en-US,en;q=0.9",
     })
     # POST is intentionally NOT retried: a retried sendMessage could post twice.
+    # raise_on_status=False: after the retry the 5xx response itself is returned, so fetch_url()
+    # sees the status and falls back to curl_cffi. (With the default True a persistent 503 raised
+    # RetryError, which v11.0 treated as "give up" -> Cloudflare-protected feeds were lost.)
     retry = Retry(total=1, connect=1, read=1, backoff_factor=0.3,
                   status_forcelist=[500, 502, 503, 504],
-                  allowed_methods=frozenset(["GET"]))
+                  allowed_methods=frozenset(["GET"]), raise_on_status=False)
     adapter = HTTPAdapter(max_retries=retry)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
@@ -357,64 +392,94 @@ def normalize_url(url: str) -> str:
 
 _DNS_ERROR_HINTS = ("name or service not known", "nodename nor servname", "failed to resolve",
                     "name resolution", "getaddrinfo", "could not resolve")
-_FALLBACK_STATUS = (401, 403, 418, 429, 503)
+
+# Browser profiles for curl_cffi, most useful first. chrome120 stays right after "chrome": v10
+# succeeded on some Cloudflare sites with it. Names this curl_cffi version doesn't know just raise
+# and are skipped.
+_IMPERSONATE_FULL = ("chrome", "chrome120", "chrome124", "chrome131", "safari", "safari17_0",
+                     "edge", "firefox")
+_IMPERSONATE_QUICK = ("chrome120", "chrome")
+
+FEED_ACCEPT = ("application/rss+xml, application/atom+xml, application/xml;q=0.9, "
+               "text/xml;q=0.8, text/html;q=0.6, */*;q=0.5")
+
+
+def _ok(response: Any, allow_304: bool) -> bool:
+    return response.status_code == 200 or (allow_304 and response.status_code == 304)
+
 
 def fetch_url(url: str, timeout: int, extra_headers: Optional[Dict] = None,
-              allow_304: bool = False) -> Optional[requests.Response]:
-    """requests first; curl_cffi (browser TLS fingerprint) only when the site blocks us
-    (401/403/418/429/503 or a connection reset); verify=False only after an SSL error.
-    DNS failures, timeouts and 404s fail fast instead of burning ~90s per dead feed."""
+              allow_304: bool = False, quick: bool = False,
+              skip_requests: bool = False) -> Optional[requests.Response]:
+    """Fetch a URL as persistently as v10 did, but with a time budget.
+
+    1. requests
+    2. curl_cffi with several browser TLS fingerprints (after ANY failure, incl. 403/404/5xx and
+       timeouts — sites that block GitHub's IPs often answer a Chrome-like client)
+    3. requests with verify=False (broken certificates)
+    4. optional FETCH_FALLBACK_TEMPLATE proxy
+    DNS failures return immediately. quick=True (variants / discovery / imports) uses fewer profiles
+    and a smaller budget."""
     http = get_http()
+    budget = QUICK_FETCH_BUDGET if quick else FETCH_BUDGET
+    deadline = time.time() + budget
     kwargs: Dict[str, Any] = {"timeout": timeout, "allow_redirects": True}
     if extra_headers:
         kwargs["headers"] = extra_headers
-    ssl_problem = False
-    try:
-        response = http.get(url, **kwargs)
-        if response.status_code == 200 or (allow_304 and response.status_code == 304):
-            return response
-        if response.status_code not in _FALLBACK_STATUS:
-            logger.warning("[FETCH] %s | HTTP %d", url, response.status_code)
-            return None
-    except requests.exceptions.SSLError as e:
-        ssl_problem = True
-        logger.info("  [HTTP] SSL error → fallback: %s | %s", url, str(e)[:80])
-    except requests.exceptions.Timeout:
-        logger.info("  [HTTP] timeout: %s", url)
-        return None
-    except requests.exceptions.ConnectionError as e:
-        if any(h in str(e).lower() for h in _DNS_ERROR_HINTS):
-            logger.info("  [HTTP] DNS failure: %s", url)
-            return None
-        logger.info("  [HTTP] connection error → fallback: %s | %s", url, str(e)[:80])
-    except Exception as e:
-        logger.info("  [HTTP] requests failed: %s | %s", url, str(e)[:80])
-        return None
+    last_status: Optional[int] = None
+    if not skip_requests:
+        try:
+            response = http.get(url, **kwargs)
+            if _ok(response, allow_304):
+                return response
+            last_status = response.status_code
+            logger.info("  [HTTP] HTTP %d → fallback: %s", response.status_code, url)
+        except requests.exceptions.ConnectionError as e:
+            if any(h in str(e).lower() for h in _DNS_ERROR_HINTS):
+                logger.info("  [HTTP] DNS failure: %s", url)
+                return None
+            logger.info("  [HTTP] connection error → fallback: %s | %s", url, str(e)[:80])
+        except Exception as e:   # SSL, timeout, RetryError, ...: every one of them gets the fallbacks
+            logger.info("  [HTTP] requests failed → fallback: %s | %s", url, str(e)[:80])
 
     if CFFI_AVAILABLE:
-        for imp in ("chrome", "safari", "edge"):
+        for imp in (_IMPERSONATE_QUICK if quick else _IMPERSONATE_FULL):
+            if time.time() > deadline:
+                logger.info("  [HTTP] time budget used up: %s", url)
+                break
             try:
                 ckw: Dict[str, Any] = {"impersonate": imp, "timeout": timeout, "allow_redirects": True}
                 if extra_headers:
                     ckw["headers"] = extra_headers
                 response = cffi_requests.get(url, **ckw)
-                if response.status_code == 200 or (allow_304 and response.status_code == 304):
+                if _ok(response, allow_304):
                     logger.info("  [HTTP] ✅ curl_cffi/%s: %s", imp, url)
                     return response
-            except Exception as e:
-                if "timed out" in str(e).lower() or "timeout" in str(e).lower():
-                    break
+                last_status = response.status_code
+            except Exception:
                 continue
-    if ssl_problem:
+
+    if time.time() <= deadline:
         try:
             response = http.get(url, verify=False, **kwargs)
-            if response.status_code == 200 or (allow_304 and response.status_code == 304):
+            if _ok(response, allow_304):
                 logger.info("  [HTTP] ✅ verify=False: %s", url)
                 return response
+            last_status = response.status_code
+        except Exception:
+            pass
+
+    if FETCH_FALLBACK_TEMPLATE and "{" in FETCH_FALLBACK_TEMPLATE and not quick:
+        try:
+            proxied = FETCH_FALLBACK_TEMPLATE.replace("{quoted_url}", quote(url, safe="")).replace("{url}", url)
+            response = http.get(proxied, timeout=max(timeout, 25))
+            if response.status_code == 200:
+                logger.info("  [HTTP] ✅ fallback proxy: %s", url)
+                return response
         except Exception as e:
-            logger.warning("[FETCH] %s | all methods failed | %s", url, str(e)[:80])
-            return None
-    logger.warning("[FETCH] %s | all methods failed", url)
+            logger.info("  [HTTP] fallback proxy failed: %s | %s", url, str(e)[:80])
+
+    logger.warning("[FETCH] %s | all methods failed (last HTTP status: %s)", url, last_status)
     return None
 
 # ============================================================
@@ -468,6 +533,8 @@ class State:
     pending: Dict[str, Dict[str, Any]] = field(default_factory=dict)       # deferred / to-retry entries
     feed_health: Dict[str, Dict[str, Any]] = field(default_factory=dict)   # {url: {fails, last_ok}}
     tg_offset: int = 0                                                      # last handled Telegram update_id
+    feed_alias: Dict[str, str] = field(default_factory=dict)               # feed url -> variant URL that worked
+    defaults_applied: Dict[str, float] = field(default_factory=dict)       # DEFAULT_FEEDS already offered
 
     @staticmethod
     def _as_dict(value: Any) -> Dict:
@@ -496,6 +563,8 @@ class State:
             pending=cls._as_dict(data.get("pending")),
             feed_health=cls._as_dict(data.get("feed_health")),
             tg_offset=int(data.get("tg_offset") or 0),
+            feed_alias=cls._as_dict(data.get("feed_alias")),
+            defaults_applied=cls._as_dict(data.get("defaults_applied")),
         )
 
     def save(self, path: str = STATE_FILE) -> None:
@@ -507,6 +576,7 @@ class State:
                 "seen_urls": ints(self.seen_urls), "seen_titles": ints(self.seen_titles),
                 "etags": self.etags, "pending": self.pending,
                 "feed_health": self.feed_health, "tg_offset": self.tg_offset,
+                "feed_alias": self.feed_alias, "defaults_applied": ints(self.defaults_applied),
             }
             temp = path + ".tmp"
             with open(temp, "w", encoding="utf-8") as f:
@@ -868,6 +938,11 @@ def resolve_feed(url: str) -> Tuple[Optional[str], str, str, List[Any], str]:
     if not response:
         return None, "", "", [], "دانلود آدرس ناموفق بود (timeout / مسدود / 404)."
     parsed = feedparser.parse(response.content)
+    if not (parsed.entries or parsed.get("version")) and looks_like_block_page(response):
+        retry_resp = fetch_url(url, FEED_TIMEOUT, skip_requests=True)
+        if retry_resp:
+            response = retry_resp
+            parsed = feedparser.parse(response.content)
     if parsed.entries or parsed.get("version"):
         host = urlparse(url).netloc
         title = clean_html(parsed.feed.get("title", "")) or host
@@ -958,6 +1033,7 @@ def feed_remove(target: str, state: State) -> Tuple[bool, str]:
     opml_save(tree)
     state.etags.pop(url, None)
     state.feed_health.pop(url, None)
+    state.feed_alias.pop(url, None)
     return True, f"🗑 حذف شد: <b>{_e(title)}</b>\n{_e(url)}"
 
 
@@ -991,6 +1067,213 @@ def export_feeds(fmt: str = "opml") -> Tuple[str, bytes]:
     return "feeds.opml", etree.tostring(tree, encoding="UTF-8", xml_declaration=True)
 
 # ============================================================
+# IMPORT (OPML file / plain URL list), DEFAULT FEEDS, DIAGNOSTICS
+# ============================================================
+
+def parse_import_data(data: bytes) -> List[Tuple[str, str, str]]:
+    """OPML (any nesting, any outline with xmlUrl) or a plain text list of URLs.
+    Returns [(feed_url, title, site_url)]."""
+    head = data[:4096].lstrip(b"\xef\xbb\xbf \t\r\n")
+    items: List[Tuple[str, str, str]] = []
+    if head.startswith(b"<"):
+        root = etree.fromstring(data, _xml_parser())
+        for node in root.iter("outline"):
+            attrs = {str(k).lower(): str(v) for k, v in node.attrib.items()}
+            url = attrs.get("xmlurl", "").strip()
+            if url:
+                items.append((url, (attrs.get("title") or attrs.get("text") or "").strip()[:200],
+                              attrs.get("htmlurl", "").strip()))
+    else:
+        for line in data.decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if line.lower().startswith(("http://", "https://")):
+                items.append((line.split()[0], "", ""))
+    return items
+
+
+def _seed_fetch(url: str) -> Tuple[str, List[Any], bool]:
+    """Download one feed to mark its current posts as seen. Returns (url, entries, downloaded_ok)."""
+    try:
+        resp = fetch_url(url, FEED_TIMEOUT, extra_headers={"Accept": FEED_ACCEPT}, quick=True)
+        if resp is None:
+            return url, [], False
+        return url, list(feedparser.parse(resp.content).entries), True
+    except Exception:
+        return url, [], False
+
+
+def import_feeds(data: bytes, state: State, include_recent: bool = False) -> Tuple[bool, str]:
+    try:
+        items = parse_import_data(data)
+    except Exception as e:
+        return False, "❌ فایل OPML معتبر نیست: " + _e(str(e)[:150])
+    if not items:
+        return False, "❌ هیچ فیدی در فایل پیدا نشد (outline با xmlUrl یا خط‌هایی که با http شروع شوند)."
+
+    tree = opml_load()
+    known = {normalize_url(n.get("xmlUrl", "")) for n in opml_feed_nodes(tree)}
+    new_items: List[Tuple[str, str, str]] = []
+    duplicate = invalid = over_limit = 0
+    for url, title, site in items:
+        if not is_safe_url(url):
+            invalid += 1
+            continue
+        key = normalize_url(url)
+        if key in known:
+            duplicate += 1
+            continue
+        if len(new_items) >= MAX_IMPORT_FEEDS:
+            over_limit += 1
+            continue
+        known.add(key)
+        new_items.append((url, title or urlparse(url).netloc, site))
+
+    summary = (f"▫️ در فایل: {len(items)}\n▫️ جدید: {len(new_items)}\n▫️ تکراری: {duplicate}\n"
+               f"▫️ نامعتبر: {invalid}")
+    if over_limit:
+        summary += f"\n▫️ نادیده (بیش از سقف {MAX_IMPORT_FEEDS}): {over_limit}"
+    if not new_items:
+        return False, "ℹ️ چیزی برای اضافه کردن نبود.\n" + summary
+
+    for url, title, site in new_items:
+        opml_add(tree, url, title, site)
+    opml_save(tree)
+
+    if include_recent or not SEED_NEW_FEEDS:
+        note = "مطالب ۷ روز اخیر فیدهای جدید در اجراهای بعدی بررسی می‌شوند (حداکثر MAX_ENTRIES_PER_RUN در هر اجرا)."
+    else:
+        seeded = unreachable = 0
+        pool = ThreadPoolExecutor(max_workers=MAX_WORKERS)
+        futures = [pool.submit(_seed_fetch, u) for u, _, _ in new_items]
+        try:
+            for fut in as_completed(futures, timeout=IMPORT_SEED_BUDGET):
+                _url, entries, ok = fut.result()
+                if ok:
+                    seeded += seed_entries(state, entries)
+                else:
+                    unreachable += 1
+        except FuturesTimeout:
+            unreachable += sum(1 for f in futures if not f.done())
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        note = f"{seeded} مطلب موجود به‌عنوان دیده‌شده ثبت شد؛ فقط مطالب جدید ارسال می‌شود."
+        if unreachable:
+            note += (f"\n⚠️ {unreachable} فید الان دریافت نشد؛ مطالب اخیرشان هر وقت دریافت شوند "
+                     "یک‌جا بررسی می‌شوند.")
+    return True, f"✅ ایمپورت انجام شد\n{summary}\n{note}"
+
+
+def tg_download_file(file_id: str) -> Optional[bytes]:
+    ok, data = tg_api("getFile", {"file_id": file_id})
+    path = (data.get("result") or {}).get("file_path") if ok else None
+    if not path:
+        return None
+    try:
+        resp = get_http().get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{path}", timeout=30)
+        return resp.content if resp.ok else None
+    except Exception as e:
+        logger.error("Telegram file download failed: %s", e)
+        return None
+
+
+MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024
+
+
+def handle_import(arg: str, msg: Optional[Dict[str, Any]], state: State) -> Tuple[bool, str]:
+    """/import  — as caption of an OPML/TXT file, as a reply to such a file, or with an OPML URL."""
+    tokens = arg.split()
+    include_recent = any(t.lower() in ("all", "--all") for t in tokens)
+    url = next((t.strip("<>") for t in tokens if t.lower().startswith(("http://", "https://"))), "")
+    msg = msg or {}
+    doc = msg.get("document") or (msg.get("reply_to_message") or {}).get("document")
+    data: Optional[bytes] = None
+    if url:
+        if not is_safe_url(url):
+            return False, "❌ آدرس نامعتبر یا غیرمجاز است."
+        resp = fetch_url(url, FEED_TIMEOUT, quick=True)
+        if resp is None:
+            return False, "❌ دانلود فایل OPML ناموفق بود."
+        data = resp.content
+    elif doc:
+        if int(doc.get("file_size") or 0) > MAX_IMPORT_FILE_BYTES:
+            return False, "❌ فایل بزرگ‌تر از ۵ مگابایت است."
+        data = tg_download_file(doc.get("file_id", ""))
+        if data is None:
+            return False, "❌ دریافت فایل از تلگرام ناموفق بود (فایل را دوباره بفرست)."
+    else:
+        return False, ("استفاده:\n• فایل OPML (یا txt با یک آدرس در هر خط) را بفرست و در کپشن بنویس /import\n"
+                       "• یا روی فایل ریپلای کن و بنویس /import\n• یا /import &lt;آدرس فایل OPML&gt;\n"
+                       "با <code>all</code> در آخر، مطالب ۷ روز اخیر هم بررسی می‌شوند.")
+    if len(data) > MAX_IMPORT_FILE_BYTES:
+        return False, "❌ فایل بزرگ‌تر از ۵ مگابایت است."
+    return import_feeds(data, state, include_recent=include_recent)
+
+
+def apply_default_feeds(state: State) -> List[str]:
+    """Add DEFAULT_FEEDS once. Returns the URLs that could not be added yet (retried next run)."""
+    not_added: List[str] = []
+    for url in DEFAULT_FEEDS:
+        key = normalize_url(url)
+        if key in state.defaults_applied:
+            continue
+        tree = opml_load()
+        if any(normalize_url(n.get("xmlUrl", "")) == key for n in opml_feed_nodes(tree)):
+            state.defaults_applied[key] = time.time()
+            continue
+        ok, msg = feed_add(url, state)
+        if ok:
+            state.defaults_applied[key] = time.time()
+            logger.info("[DEFAULT] added %s", url)
+            _reply("➕ فید پیش‌فرض اضافه شد\n" + msg.split("\n", 1)[-1])
+        else:
+            logger.warning("[DEFAULT] could not add %s yet: %s", url,
+                           _strip_tags(msg).replace("\n", " ")[:200])
+            not_added.append(url)
+    return not_added
+
+
+def diagnose_url(url: str) -> List[str]:
+    """What does the machine that runs the bot (GitHub's runner) really get from this URL?"""
+    url = url.strip().strip("<>")
+    if not is_safe_url(url):
+        return ["❌ آدرس نامعتبر یا غیرمجاز است."]
+    headers = {"Accept": FEED_ACCEPT}
+    lines = [f"🔍 {url}"]
+
+    def describe(resp: Any, seconds: float) -> str:
+        ct = (resp.headers.get("content-type") or "?").split(";")[0]
+        extra = " [Cloudflare]" if resp.headers.get("cf-ray") else ""
+        kind = ""
+        if resp.status_code == 200:
+            parsed = feedparser.parse(resp.content)
+            if parsed.entries:
+                kind = f" ✅ فید، {len(parsed.entries)} مطلب"
+            elif looks_like_block_page(resp):
+                kind = " 🚧 صفحه‌ی چک ربات / بلاک"
+            else:
+                kind = " ⚠️ فید نیست"
+        return f"{resp.status_code} {ct} {len(resp.content)}B{kind}{extra} ({seconds:.1f}s)"
+
+    t0 = time.time()
+    try:
+        r = get_http().get(url, timeout=FEED_TIMEOUT, headers=headers)
+        lines.append("requests: " + describe(r, time.time() - t0))
+    except Exception as e:
+        lines.append(f"requests: ❌ {type(e).__name__}: {str(e)[:90]}")
+    if not CFFI_AVAILABLE:
+        lines.append("curl_cffi نصب نیست (requirements.txt را بررسی کن).")
+        return lines
+    for imp in _IMPERSONATE_FULL:
+        t0 = time.time()
+        try:
+            r = cffi_requests.get(url, impersonate=imp, timeout=FEED_TIMEOUT, headers=headers,
+                                  allow_redirects=True)
+            lines.append(f"{imp}: " + describe(r, time.time() - t0))
+        except Exception as e:
+            lines.append(f"{imp}: ❌ {str(e)[:70]}")
+    return lines
+
+# ============================================================
 # TELEGRAM COMMANDS  (polled with getUpdates at the start of each run)
 # ============================================================
 
@@ -1001,7 +1284,10 @@ HELP_TEXT = (
     "/add &lt;url&gt; all - افزودن همراه با مطالب ۷ روز اخیر\n"
     "/remove &lt;شماره | آدرس | بخشی از نام&gt; - حذف فید\n"
     "/export - دریافت فایل OPML\n"
-    "/export txt - دریافت لیست آدرس‌ها\n\n"
+    "/export txt - دریافت لیست آدرس‌ها\n"
+    "/import - ایمپورت: فایل OPML (یا txt) را بفرست و در کپشن بنویس /import، "
+    "یا روی فایل ریپلای کن، یا /import &lt;آدرس فایل&gt;. با <code>all</code> مطالب اخیر هم بررسی می‌شوند\n"
+    "/diag &lt;url&gt; - بررسی اینکه سرور اجرا (GitHub) چه جوابی از این آدرس می‌گیرد\n\n"
     "ℹ️ دستورها هنگام اجرای بعدی ربات اعمال می‌شوند. بعد از هر حذف شماره‌ها تغییر می‌کنند؛ "
     "برای حذف مطمئن از آدرس استفاده کن."
 )
@@ -1024,8 +1310,9 @@ def _reply(text: str) -> None:
     tg_send_html(text, link_preview={"is_disabled": True})
 
 
-def handle_command(text: str, state: State) -> bool:
-    """Run one /command. Returns True if it was one of ours."""
+def handle_command(text: str, state: State, msg: Optional[Dict[str, Any]] = None) -> bool:
+    """Run one /command. `msg` is the Telegram message (needed by /import for the attached file).
+    Returns True if it was one of ours."""
     parts = text.split(None, 1)
     cmd = parts[0].lower().split("@")[0]
     arg = parts[1].strip() if len(parts) > 1 else ""
@@ -1040,13 +1327,22 @@ def handle_command(text: str, state: State) -> bool:
             _reply("استفاده: /add آدرس_فید\nمثال: /add https://example.com/feed.xml")
             return True
         include_all = any(t.lower() in ("all", "--all") for t in tokens[1:])
-        ok, msg = feed_add(tokens[0], state, include_recent=include_all)
+        ok, reply = feed_add(tokens[0], state, include_recent=include_all)
         logger.info("[CMD] /add %s -> %s", tokens[0], "ok" if ok else "failed")
-        _reply(msg)
+        _reply(reply)
     elif cmd in ("/remove", "/delete", "/del", "/rm"):
-        ok, msg = feed_remove(arg, state)
+        ok, reply = feed_remove(arg, state)
         logger.info("[CMD] /remove %s -> %s", arg, "ok" if ok else "failed")
-        _reply(msg)
+        _reply(reply)
+    elif cmd == "/import":
+        ok, reply = handle_import(arg, msg, state)
+        logger.info("[CMD] /import -> %s", "ok" if ok else "failed")
+        _reply(reply)
+    elif cmd == "/diag":
+        if not arg:
+            _reply("استفاده: /diag آدرس_فید")
+            return True
+        _reply("<pre>" + _e("\n".join(diagnose_url(arg.split()[0]))) + "</pre>")
     elif cmd == "/export":
         fmt = (arg.split() or ["opml"])[0].lower()
         fmt = "txt" if fmt == "txt" else "opml"
@@ -1082,14 +1378,14 @@ def process_telegram_commands(state: State) -> int:
             msg = upd.get("message") or upd.get("channel_post")
             if not msg:
                 continue
-            text = (msg.get("text") or "").strip()
+            text = (msg.get("text") or msg.get("caption") or "").strip()   # caption: /import + file
             if not text.startswith("/"):
                 continue
             if not is_authorized(msg):
                 logger.info("[CMD] ignored command from unauthorized chat/user")
                 continue
             try:
-                if handle_command(text, state):
+                if handle_command(text, state, msg):
                     handled += 1
             except Exception as e:
                 logger.exception("[CMD] failed: %s", e)
@@ -1232,7 +1528,23 @@ def filter_entries_by_date(entries: List[Any], max_undated: int = MAX_UNDATED_EN
 FEED_OK, FEED_NOT_MODIFIED, FEED_EMPTY, FEED_FAILED = "ok", "not_modified", "empty", "failed"
 
 
-def try_fetch_feed_url(url: str, etags: Dict) -> Tuple[List[Any], str]:
+_BLOCK_MARKERS = ("just a moment", "cf-chl", "challenge-platform", "captcha", "access denied",
+                  "attention required", "enable javascript", "are you a robot", "ddos protection",
+                  "verify you are human", "checking your browser", "request blocked")
+
+
+def looks_like_block_page(response: Any) -> bool:
+    """HTML (not XML) that looks like a WAF / bot-check page."""
+    try:
+        head = response.text[:6000].lower()
+    except Exception:
+        return False
+    if head.lstrip().startswith("<?xml") or "<rss" in head[:800] or "<feed" in head[:800]:
+        return False
+    return any(m in head for m in _BLOCK_MARKERS)
+
+
+def try_fetch_feed_url(url: str, etags: Dict, quick: bool = False) -> Tuple[List[Any], str]:
     """Returns (entries, status) — status is one of FEED_OK / FEED_NOT_MODIFIED / FEED_EMPTY / FEED_FAILED.
     (v10 returned ([], False) for both '304' and 'failed', which made every failed feed look successful
     and meant URL variants were never tried.)"""
@@ -1243,7 +1555,8 @@ def try_fetch_feed_url(url: str, etags: Dict) -> Tuple[List[Any], str]:
     if etag_data.get("last_modified"):
         extra_headers["If-Modified-Since"] = etag_data["last_modified"]
 
-    response = fetch_url(url, FEED_TIMEOUT, extra_headers=extra_headers or None, allow_304=True)
+    extra_headers.setdefault("Accept", FEED_ACCEPT)
+    response = fetch_url(url, FEED_TIMEOUT, extra_headers=extra_headers, allow_304=True, quick=quick)
     if not response:
         return [], FEED_FAILED
 
@@ -1253,6 +1566,18 @@ def try_fetch_feed_url(url: str, etags: Dict) -> Tuple[List[Any], str]:
             etags[url]["last_fetch"] = time.time()
         return [], FEED_NOT_MODIFIED
 
+    parsed_feed = feedparser.parse(response.content)
+
+    # Some WAFs answer plain `requests` with HTTP 200 and a "Just a moment..." / captcha page.
+    # That is not a feed: ask again through the browser-fingerprint clients.
+    if not parsed_feed.entries and looks_like_block_page(response):
+        logger.info("  [FEED] block page instead of a feed → retrying with curl_cffi: %s", url)
+        retry_resp = fetch_url(url, FEED_TIMEOUT, extra_headers=extra_headers, allow_304=True,
+                               quick=quick, skip_requests=True)
+        if retry_resp and retry_resp.status_code == 200:
+            response = retry_resp
+            parsed_feed = feedparser.parse(response.content)
+
     def remember_etag() -> None:
         etags[url] = {"etag": response.headers.get("ETag"),
                       "last_modified": response.headers.get("Last-Modified"),
@@ -1261,7 +1586,6 @@ def try_fetch_feed_url(url: str, etags: Dict) -> Tuple[List[Any], str]:
     ct = response.headers.get("content-type", "").lower()
     is_html = "text/html" in ct or "application/xhtml" in ct
 
-    parsed_feed = feedparser.parse(response.content)
     if parsed_feed.entries:
         max_undated = MAX_UNDATED_ENTRIES_HTML_FEED if is_html else MAX_UNDATED_ENTRIES_PER_FEED
         entries = filter_entries_by_date(parsed_feed.entries[:POSTS_PER_FEED], max_undated)
@@ -1280,7 +1604,7 @@ def try_fetch_feed_url(url: str, etags: Dict) -> Tuple[List[Any], str]:
     for rss_url in discovered:
         if normalize_url(rss_url) == normalize_url(url) or not is_safe_url(rss_url):
             continue
-        rss_response = fetch_url(rss_url, FEED_TIMEOUT, allow_304=True)
+        rss_response = fetch_url(rss_url, FEED_TIMEOUT, allow_304=True, quick=True)
         if rss_response and rss_response.status_code == 200:
             rss_parsed = feedparser.parse(rss_response.content)
             if rss_parsed.entries:
@@ -1297,11 +1621,21 @@ def try_fetch_feed_url(url: str, etags: Dict) -> Tuple[List[Any], str]:
     return [], FEED_FAILED
 
 
-def fetch_single_feed(feed: Any, etags: Dict, health: Dict) -> Tuple[List[Any], str]:
+def fetch_single_feed(feed: Any, etags: Dict, health: Dict,
+                      aliases: Optional[Dict[str, str]] = None) -> Tuple[List[Any], str]:
     feed_url = feed.get("url") if isinstance(feed, dict) else getattr(feed, "url", None)
     if not feed_url or not is_safe_url(feed_url):
         return [], FEED_FAILED
+    aliases = aliases if aliases is not None else {}
     try:
+        # A variant that worked before (https→http, www., /feed/, mirror ...) is tried first.
+        alias = aliases.get(feed_url)
+        if alias and is_safe_url(alias):
+            a_entries, a_status = try_fetch_feed_url(alias, etags)
+            if a_status in (FEED_OK, FEED_NOT_MODIFIED, FEED_EMPTY):
+                return a_entries[:POSTS_PER_FEED], a_status
+            aliases.pop(feed_url, None)   # stopped working
+
         entries, status = try_fetch_feed_url(feed_url, etags)
         if status == FEED_FAILED:
             logger.info("  [FEED] Retry in 2s: %s", feed_url)
@@ -1309,9 +1643,12 @@ def fetch_single_feed(feed: Any, etags: Dict, health: Dict) -> Tuple[List[Any], 
             entries, status = try_fetch_feed_url(feed_url, etags)
         if status == FEED_FAILED and (health.get(feed_url) or {}).get("fails", 0) < VARIANT_SKIP_AFTER_FAILS:
             for variant_url in generate_url_variants(feed_url):
-                v_entries, v_status = try_fetch_feed_url(variant_url, etags)
+                if not is_safe_url(variant_url):
+                    continue
+                v_entries, v_status = try_fetch_feed_url(variant_url, etags, quick=True)
                 if v_status in (FEED_OK, FEED_NOT_MODIFIED):
                     logger.info("  [FEED] ✅ Variant: %s", variant_url)
+                    aliases[feed_url] = variant_url
                     return v_entries[:POSTS_PER_FEED], v_status
         return entries[:POSTS_PER_FEED], status
     except Exception as e:
@@ -1813,6 +2150,15 @@ def main() -> None:
             logger.exception("Command processing failed: %s", e)
         state.save()  # persist offset + changes right away so a crash can't replay commands
 
+    # 2) Built-in default feeds (added once; afterwards you can /remove them)
+    default_warnings: List[str] = []
+    if DEFAULT_FEEDS_ENABLED and DEFAULT_FEEDS:
+        try:
+            default_warnings = apply_default_feeds(state)
+        except Exception as e:
+            logger.exception("Default feeds failed: %s", e)
+        state.save()
+
     if not gemini_client and not groq_client:
         logger.error("No AI provider configured.")
         return
@@ -1849,7 +2195,8 @@ def main() -> None:
     now_ts = time.time()
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = {executor.submit(fetch_single_feed, feed, state.etags, state.feed_health): feed
+        futures = {executor.submit(fetch_single_feed, feed, state.etags, state.feed_health,
+                                   state.feed_alias): feed
                    for feed in feeds}
         for future in as_completed(futures):
             feed = futures[future]
@@ -1871,6 +2218,8 @@ def main() -> None:
     # forget health records of feeds that are no longer in the OPML
     for url in [u for u in state.feed_health if normalize_url(u) not in _seen_feed_urls]:
         state.feed_health.pop(url, None)
+    for url in [u for u in state.feed_alias if normalize_url(u) not in _seen_feed_urls]:
+        state.feed_alias.pop(url, None)
 
     fetch_time = round(time.time() - start, 1)
     logger.info("Successful feeds: %d/%d (fetch: %ss)", successful_feeds, len(feeds), fetch_time)
@@ -1941,6 +2290,9 @@ def main() -> None:
     if chronic:
         chronic_str = (f"\n\n⚠️ <b>فیدهای مشکل‌دار (بیش از {HEALTH_WARN_AFTER_FAILS} اجرا):</b>\n"
                        + "\n".join(_e(u) for u in chronic[:10]) + "\nبا /remove حذف کن.")
+    if default_warnings:
+        chronic_str += ("\n\n⚠️ <b>فید پیش‌فرض هنوز اضافه نشد:</b>\n"
+                        + "\n".join(_e(w) for w in default_warnings[:5]))
     status_msg = (
         f"📥 <b>RSS دریافت شد</b> ({fetch_time}s)\n\n"
         f"▫️ فیدهای موفق: {successful_feeds}/{len(feeds)}\n"
@@ -2040,6 +2392,11 @@ def cli(argv: List[str]) -> int:
     p_ex = sub.add_parser("export", help="export the feed list")
     p_ex.add_argument("--format", choices=["opml", "txt"], default="opml")
     p_ex.add_argument("-o", "--output", help="output file (default: stdout)")
+    p_im = sub.add_parser("import", help="import feeds from an OPML file or a text list of URLs")
+    p_im.add_argument("file")
+    p_im.add_argument("--all", action="store_true", help="also process recent posts of imported feeds")
+    p_dg = sub.add_parser("diag", help="diagnose how a URL is fetched from this machine")
+    p_dg.add_argument("url")
     args = parser.parse_args(argv)
 
     if args.cmd in (None, "run"):
@@ -2061,11 +2418,30 @@ def cli(argv: List[str]) -> int:
             sys.stdout.write(data.decode("utf-8"))
         return 0
 
+    if args.cmd == "diag":
+        for line in diagnose_url(args.url):
+            print(_strip_tags(line))
+        return 0
+
     try:
         state = State.load()
     except StateCorrupt as e:
         print(f"State error: {e}", file=sys.stderr)
         return 1
+    if args.cmd == "import":
+        try:
+            with open(args.file, "rb") as f:
+                data = f.read(MAX_IMPORT_FILE_BYTES + 1)
+        except OSError as e:
+            print(f"Cannot read {args.file}: {e}", file=sys.stderr)
+            return 1
+        if len(data) > MAX_IMPORT_FILE_BYTES:
+            print("File too large.", file=sys.stderr)
+            return 1
+        ok, msg = import_feeds(data, state, include_recent=args.all)
+        state.save()
+        print(_strip_tags(msg))
+        return 0 if ok else 1
     if args.cmd == "add":
         ok, msg = feed_add(args.url, state, include_recent=args.all)
     else:
