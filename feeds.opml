@@ -227,8 +227,6 @@
     <outline text="Sploitus.com Exploits RSS Feed" title="Sploitus.com Exploits RSS Feed" type="rss" xmlUrl="https://sploitus.com/rss"/>
     <outline text="exp库-打造中文最大exploit库" title="exp库-打造中文最大exploit库" type="rss" xmlUrl="http://www.expku.com/rss/rss.xml"/>
     <outline text="phpMyAdmin security announcements" title="phpMyAdmin security announcements" type="rss" xmlUrl="http://www.phpmyadmin.net/home_page/security/index.xml"/>
-    <outline text="Vulners.com RSS Feed" title="Vulners.com RSS Feed" type="rss" xmlUrl="https://vulners.com/rss.xml?query=type:hackerone"/>
-    <outline text="Vulners.com RSS Feed" title="Vulners.com RSS Feed" type="rss" xmlUrl="https://vulners.com/rss.xml"/>
     <outline text="VulDB Recent Entries" title="VulDB Recent Entries" type="rss" xmlUrl="https://vuldb.com/en/?rss.recent"/>
     <outline text="Exploit-DB.com RSS Feed" title="Exploit-DB.com RSS Feed" type="rss" xmlUrl="http://www.exploit-db.com/rss.xml"/>
     <outline text="CERT Recently Published Vulnerability Notes" title="CERT Recently Published Vulnerability Notes" type="rss" xmlUrl="http://www.kb.cert.org/vulfeed"/>
