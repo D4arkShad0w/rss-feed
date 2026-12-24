@@ -96,7 +96,6 @@
     <outline text="Treadstone 71 Iranian Briefs" title="Treadstone 71 Iranian Briefs" type="rss" xmlUrl="https://www.treadstone71.com/intelligence-briefs/iranian-briefs" htmlUrl="https://www.treadstone71.com/intelligence-briefs/iranian-briefs" rssfr-numPosts="0" rssfr-favicon="https://icons.feedercdn.com/www.treadstone71.com" rssfr-useNotifications="0" rssfr-updateInterval=""/>
     <outline text="Awesome C++ Weekly" title="Awesome C++ Weekly" type="rss" xmlUrl="https://cpp.libhunt.com/newsletter/feed" htmlUrl="https://cpp.libhunt.com/newsletter/feed" rssfr-numPosts="0" rssfr-favicon="https://icons.feedercdn.com/cpp.libhunt.com" rssfr-useNotifications="0" rssfr-updateInterval=""/>
     <outline text="Pavel Yosifovich" title="Pavel Yosifovich" type="rss" xmlUrl="https://scorpiosoftware.net/feed/" htmlUrl="https://scorpiosoftware.net" rssfr-numPosts="0" rssfr-favicon="https://icons.feedercdn.com/scorpiosoftware.net" rssfr-useNotifications="0" rssfr-updateInterval=""/>
-    <outline text="unSafe.sh - 不安全" title="unSafe.sh - 不安全" type="rss" xmlUrl="https://unsafe.sh/rss.xml" htmlUrl="https://unsafe.sh/" rssfr-numPosts="0" rssfr-favicon="https://icons.feedercdn.com/unsafe.sh" rssfr-useNotifications="0" rssfr-updateInterval="7200000"/>
     <outline text="MaskRay" title="MaskRay" type="rss" xmlUrl="https://maskray.me/blog/atom.xml" htmlUrl="http://maskray.me/blog/" rssfr-numPosts="0" rssfr-favicon="https://icons.feedercdn.com/maskray.me" rssfr-useNotifications="0" rssfr-updateInterval=""/>
     <outline text="Seebug 最新漏洞" title="Seebug 最新漏洞" type="rss" xmlUrl="https://www.seebug.org/rss/new/" htmlUrl="https://www.seebug.org/rss/new" rssfr-numPosts="0" rssfr-favicon="https://icons.feedercdn.com/www.seebug.org" rssfr-useNotifications="0" rssfr-updateInterval=""/>
     <outline text="安全脉搏" title="安全脉搏" type="rss" xmlUrl="https://www.secpulse.com/feed" htmlUrl="https://www.secpulse.com" rssfr-numPosts="0" rssfr-favicon="https://icons.feedercdn.com/www.secpulse.com" rssfr-useNotifications="0" rssfr-updateInterval=""/>
@@ -230,7 +229,6 @@
     <outline text="phpMyAdmin security announcements" title="phpMyAdmin security announcements" type="rss" xmlUrl="http://www.phpmyadmin.net/home_page/security/index.xml"/>
     <outline text="Vulners.com RSS Feed" title="Vulners.com RSS Feed" type="rss" xmlUrl="https://vulners.com/rss.xml?query=type:hackerone"/>
     <outline text="Vulners.com RSS Feed" title="Vulners.com RSS Feed" type="rss" xmlUrl="https://vulners.com/rss.xml"/>
-    <outline text="VulDB Recent Entries" title="VulDB Recent Entries" type="rss" xmlUrl="https://vuldb.com/?rss.recent"/>
     <outline text="VulDB Recent Entries" title="VulDB Recent Entries" type="rss" xmlUrl="https://vuldb.com/en/?rss.recent"/>
     <outline text="Exploit-DB.com RSS Feed" title="Exploit-DB.com RSS Feed" type="rss" xmlUrl="http://www.exploit-db.com/rss.xml"/>
     <outline text="CERT Recently Published Vulnerability Notes" title="CERT Recently Published Vulnerability Notes" type="rss" xmlUrl="http://www.kb.cert.org/vulfeed"/>
