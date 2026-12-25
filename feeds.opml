@@ -224,7 +224,6 @@
     <outline text="Pentester Academy Blog - Medium" title="Pentester Academy Blog - Medium" type="rss" xmlUrl="https://blog.pentesteracademy.com/feed"/>
     <outline text="Attify Blog - IoT Security, Pentesting and Exploitation" title="Attify Blog - IoT Security, Pentesting and Exploitation" type="rss" xmlUrl="https://blog.attify.com/rss/"/>
     <outline text="Blog" title="Blog" type="rss" xmlUrl="https://sevenlayers.com/index.php/blog?format=feed&amp;type=rss"/>
-    <outline text="Sploitus.com Exploits RSS Feed" title="Sploitus.com Exploits RSS Feed" type="rss" xmlUrl="https://sploitus.com/rss"/>
     <outline text="exp库-打造中文最大exploit库" title="exp库-打造中文最大exploit库" type="rss" xmlUrl="http://www.expku.com/rss/rss.xml"/>
     <outline text="phpMyAdmin security announcements" title="phpMyAdmin security announcements" type="rss" xmlUrl="http://www.phpmyadmin.net/home_page/security/index.xml"/>
     <outline text="VulDB Recent Entries" title="VulDB Recent Entries" type="rss" xmlUrl="https://vuldb.com/en/?rss.recent"/>
@@ -243,7 +242,6 @@
     <outline text="Kali Linux Tutorials" title="Kali Linux Tutorials" type="rss" xmlUrl="https://kalilinuxtutorials.com/feed/"/>
     <outline text="PentestTools" title="PentestTools" type="rss" xmlUrl="https://pentesttools.net/feed/"/>
     <outline text="Penetration Testing Tools, ML and Linux Tutorials" title="Penetration Testing Tools, ML and Linux Tutorials" type="rss" xmlUrl="https://reconshell.com/feed/"/>
-    <outline text="KitPloit - PenTest Tools!" title="KitPloit - PenTest Tools!" type="rss" xmlUrl="http://feeds.feedburner.com/PentestTools"/>
     <outline text="Hacking Articles" title="Hacking Articles" type="rss" xmlUrl="https://www.hackingarticles.in/feed/"/>
     <outline text="InfoSec Write-ups - Medium" title="InfoSec Write-ups - Medium" type="rss" xmlUrl="https://infosecwriteups.com/feed"/>
     <outline text="喜马拉雅安全响应平台" title="喜马拉雅安全响应平台" type="rss" xmlUrl="https://wechat2rss.xlab.app/feed/ad318af292cc4ba7c2466b7a2665b18f760c72ae.xml"/>
