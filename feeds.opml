@@ -482,5 +482,6 @@
     <outline text="bluE0x00" title="bluE0x00" type="rss" xmlUrl="https://wechat2rss.xlab.app/feed/9767c848d0a4d5858d8bb565bc762dde94eeeee1.xml"/>
     <outline text="GobySec" title="GobySec" type="rss" xmlUrl="https://wechat2rss.xlab.app/feed/84fdb53acad07ab607128a9f387cefdee53809dd.xml"/>
     <outline text="网安寻路人" title="网安寻路人" type="rss" xmlUrl="https://wechat2rss.xlab.app/feed/d93b4641ef7b9ab5bb7a2d41d799544d45ace291.xml"/>
+    <outline text="Security Research Papers — All Venues" title="Security Research Papers — All Venues" type="rss" xmlUrl="https://poniso90-source.github.io/security-papers-rss/feeds/main.xml" htmlUrl="https://poniso90-source.github.io/security-papers-rss/"/>
   </body>
 </opml>
