@@ -1709,11 +1709,20 @@ def detect_source(entry: Any) -> str:
         return "WeChat"
     return ""
 
+# Only real article URLs: /s/XXXX or /s?__biz=...
+WECHAT_ARTICLE_RE = re.compile(
+    r'https?://mp\.weixin\.qq\.com/s(?:/[A-Za-z0-9_\-]+|\?[^\s"\'<>\\]+)',
+    re.IGNORECASE,
+)
+
 def extract_original_link(fallback_url: str, *html_sources: Optional[str]) -> str:
+    # The link is already a WeChat article: keep it
+    if fallback_url and WECHAT_ARTICLE_RE.match(fallback_url):
+        return fallback_url
     for source_html in html_sources:
         if not source_html:
             continue
-        match = re.search(r'https?://mp\.weixin\.qq\.com/[^\s"<>]+', source_html, re.IGNORECASE)
+        match = WECHAT_ARTICLE_RE.search(source_html)
         if match:
             return html.unescape(match.group(0)).rstrip(".,);]")
     return fallback_url
