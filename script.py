@@ -1,7 +1,20 @@
 """
-RSS Security News Bot - v11.1
+RSS Security News Bot - v11.2
 =============================
 Based on v10 (Persian prompts, filters, RTL fix, model fail-over are unchanged).
+
+What's new in v11.2 (duplicate-post fixes)
+------------------------------------------
+* Cross-source dedup: the same story arriving from several feeds with different URLs and
+  slightly different titles (reposts, syndication, WeChat advisory copies ...) is now caught
+  via 1) aggressive title normalization + exact match, 2) story identifiers (CVE / GHSA /
+  CNNVD / CNVD / QVD extracted from the title), 3) fuzzy token similarity (Jaccard).
+* New state keys `recent_titles` / `recent_ids` (TTL 14 days, capped) — old state files stay
+  compatible, nothing has to be deleted.
+* Seeding a new feed (/add, /import, default feeds) now also records normalized titles and
+  story identifiers, so later copies of those posts are deduped too.
+* sendMessage timeout raised 10s → 30s: on a timeout Telegram may have actually posted the
+  message, but the entry stayed pending and was analyzed and POSTED AGAIN on the next run.
 
 What's new in v11.1
 -------------------
@@ -141,6 +154,12 @@ MAX_DISCOVERED_FEEDS = 5
 MAX_STATE_SIZE = 50000
 MAX_PENDING = 1000                    # deferred / to-retry entries kept between runs
 MIN_TITLE_DEDUP_LEN = 12              # shorter titles ("Update", "News") are not used for dedupe
+MIN_FUZZY_TITLE_LEN = 8               # normalized titles shorter than this skip fuzzy dedupe
+FUZZY_TITLE_THRESHOLD = 0.70          # token-Jaccard similarity treated as the same story
+FUZZY_MIN_SHARED_TOKENS = 4           # and at least this many shared (non-stopword) tokens
+RECENT_TITLE_TTL_DAYS = 14            # how long normalized titles / story IDs stay in state
+MAX_RECENT_TITLES = 3000
+MAX_RECENT_IDS = 1500
 VARIANT_SKIP_AFTER_FAILS = 3          # stop trying URL variants for feeds failing this many runs
 HEALTH_WARN_AFTER_FAILS = 5           # warn in the status message after this many failed runs
 
@@ -523,6 +542,121 @@ def title_hash_of(title: str) -> str:
     return hashlib.sha256(t.encode("utf-8")).hexdigest()
 
 
+# ============================================================
+# CROSS-SOURCE DEDUP (v11.2)
+# The same story often arrives from several feeds with different URLs and slightly
+# different titles (reposts, syndication, WeChat advisory copies ...). Exact GUID/URL/
+# title-hash checks miss those, so we add: normalized-title exact match, story
+# identifiers (CVE/GHSA/CNNVD/CNVD/QVD) and fuzzy token similarity.
+# ============================================================
+
+_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670\u0640]")          # Arabic diacritics + tatweel
+_INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")   # zero-width / bidi marks
+_WS_RE = re.compile(r"\s+")
+_TRAILING_SOURCE_RE = re.compile(r"\s+[|｜]\s*[^|｜]{2,40}$")        # "Title | SiteName" suffix
+
+_ARABIC_MAP = str.maketrans({"ي": "ی", "ك": "ک", "أ": "ا", "إ": "ا", "آ": "ا", "ة": "ه"})
+
+_STORY_ID_RES = [re.compile(p, re.IGNORECASE) for p in (
+    r"\bCVE-\d{4}-\d{4,7}\b",
+    r"\bGHSA(?:-[a-z0-9]{4}){3}",
+    r"\bCNNVD-\d{6,}-\d{2,}",
+    r"\bCNVD-\d{4}-\d{4,}",
+    r"\bQVD-\d{4}-\d{4,}",
+)]
+_MAX_IDS_PER_TITLE = 5
+
+_EN_STOPWORDS = {"the", "a", "an", "of", "in", "on", "for", "to", "by", "with", "and", "or",
+                 "is", "are", "was", "were", "be", "been", "as", "at", "from", "this", "that",
+                 "it", "its", "new", "into", "over", "after", "amid", "via", "up", "out",
+                 "no", "not", "but", "how", "why", "what", "when", "vs"}
+_FA_STOPWORDS = {"از", "به", "با", "در", "که", "این", "برای", "است", "های", "یک", "تا", "و",
+                 "روی", "را", "هم", "شد", "شده", "می", "نیز", "ها"}
+_STOPWORDS = _EN_STOPWORDS | _FA_STOPWORDS
+
+
+def normalize_title(title: str) -> str:
+    """Aggressive normalization for duplicate detection (NOT for display):
+    unescape HTML, unify Arabic/Persian letters, drop diacritics/invisible marks,
+    strip a trailing "| SiteName" suffix, casefold, collapse whitespace."""
+    t = clean_html(title or "")
+    if not t:
+        return ""
+    t = _DIACRITICS_RE.sub("", t)
+    t = t.translate(_ARABIC_MAP)
+    t = _TRAILING_SOURCE_RE.sub("", t)
+    t = re.sub(r"【[^】]{0,40}】", " ", t)   # 【风险通告】-style tag noise (incl. content)
+    t = t.replace("「", " ").replace("」", " ")
+    t = _INVISIBLE_RE.sub("", t)
+    t = t.casefold()
+    return _WS_RE.sub(" ", t).strip(" .:;!,、，。")
+
+
+def title_tokens(norm_title: str) -> Set[str]:
+    """Tokens for fuzzy matching: unicode words (minus stopwords), number groups and
+    CJK character bigrams (Chinese titles have no spaces)."""
+    toks: Set[str] = set()
+    for w in re.findall(r"[^\W\d_]{2,}", norm_title, re.UNICODE):
+        toks.add(w)
+    for num in re.findall(r"\d{2,}", norm_title):
+        toks.add(num)
+    for run in re.findall(r"[\u3400-\u9fff\uf900-\ufaff]+", norm_title):
+        if len(run) == 1:
+            toks.add(run)
+        else:
+            toks.update(run[i:i + 2] for i in range(len(run) - 1))
+    return toks - _STOPWORDS
+
+
+def extract_identifiers(title: str) -> Set[str]:
+    """Story identifiers that pin down one specific vulnerability/story, e.g. the same
+    WeChat advisory republished by 20 accounts under 20 different titles."""
+    if not title:
+        return set()
+    out: Set[str] = set()
+    for rx in _STORY_ID_RES:
+        for m in rx.finditer(title):
+            out.add(m.group(0).upper())
+            if len(out) >= _MAX_IDS_PER_TITLE:
+                return out
+    return out
+
+
+class TitleIndex:
+    """In-memory token index over normalized titles for fast fuzzy duplicate lookup."""
+
+    def __init__(self) -> None:
+        self._tokens: Dict[str, Set[str]] = {}
+        self._inv: Dict[str, Set[str]] = {}
+
+    def add(self, norm_title: str) -> None:
+        if not norm_title or norm_title in self._tokens:
+            return
+        toks = title_tokens(norm_title)
+        if len(toks) < 3:                      # too generic — never match fuzzily
+            return
+        self._tokens[norm_title] = toks
+        for t in toks:
+            self._inv.setdefault(t, set()).add(norm_title)
+
+    def find_duplicate(self, norm_title: str) -> Optional[str]:
+        toks = title_tokens(norm_title)
+        if len(toks) < 3:
+            return None
+        counts: Dict[str, int] = {}
+        for t in toks:
+            for key in self._inv.get(t, ()):
+                counts[key] = counts.get(key, 0) + 1
+        for key, shared in counts.items():
+            other = self._tokens.get(key)
+            if not other:
+                continue
+            union = len(toks) + len(other) - shared
+            if union and shared >= FUZZY_MIN_SHARED_TOKENS and shared / union >= FUZZY_TITLE_THRESHOLD:
+                return key
+        return None
+
+
 @dataclass
 class State:
     seen: Dict[str, float] = field(default_factory=dict)
@@ -535,6 +669,8 @@ class State:
     tg_offset: int = 0                                                      # last handled Telegram update_id
     feed_alias: Dict[str, str] = field(default_factory=dict)               # feed url -> variant URL that worked
     defaults_applied: Dict[str, float] = field(default_factory=dict)       # DEFAULT_FEEDS already offered
+    recent_titles: Dict[str, float] = field(default_factory=dict)          # normalized title -> ts (v11.2)
+    recent_ids: Dict[str, float] = field(default_factory=dict)             # CVE/GHSA/... -> ts (v11.2)
 
     @staticmethod
     def _as_dict(value: Any) -> Dict:
@@ -565,6 +701,8 @@ class State:
             tg_offset=int(data.get("tg_offset") or 0),
             feed_alias=cls._as_dict(data.get("feed_alias")),
             defaults_applied=cls._as_dict(data.get("defaults_applied")),
+            recent_titles=cls._as_dict(data.get("recent_titles")),
+            recent_ids=cls._as_dict(data.get("recent_ids")),
         )
 
     def save(self, path: str = STATE_FILE) -> None:
@@ -577,6 +715,7 @@ class State:
                 "etags": self.etags, "pending": self.pending,
                 "feed_health": self.feed_health, "tg_offset": self.tg_offset,
                 "feed_alias": self.feed_alias, "defaults_applied": ints(self.defaults_applied),
+                "recent_titles": self.recent_titles, "recent_ids": self.recent_ids,
             }
             temp = path + ".tmp"
             with open(temp, "w", encoding="utf-8") as f:
@@ -585,7 +724,8 @@ class State:
         except Exception as e:
             logger.error("State save error: %s", e)
 
-    def mark_seen(self, entry_id: str, link: str, title: str, when: Optional[float] = None) -> None:
+    def mark_seen(self, entry_id: str, link: str, title: str,
+                  summary: str = "", when: Optional[float] = None) -> None:
         when = when or time.time()
         if entry_id:
             self.seen[entry_id] = when
@@ -594,6 +734,11 @@ class State:
         th = title_hash_of(title)
         if th:
             self.seen_titles[th] = when
+        nt = normalize_title(title)
+        if len(nt) >= MIN_FUZZY_TITLE_LEN:
+            self.recent_titles[nt] = when
+        for sid in extract_identifiers(title):
+            self.recent_ids[sid] = when
 
     def cleanup(self) -> None:
         def cap(d: Dict, name: str) -> Dict:
@@ -605,6 +750,17 @@ class State:
         self.seen = cap(self.seen, "seen")
         self.seen_urls = cap(self.seen_urls, "seen_urls")
         self.seen_titles = cap(self.seen_titles, "seen_titles")
+        cutoff = time.time() - RECENT_TITLE_TTL_DAYS * 86400
+        for name in ("recent_titles", "recent_ids"):
+            d: Dict[str, float] = getattr(self, name)
+            expired = {k: v for k, v in d.items() if v > cutoff}
+            if len(expired) < len(d):
+                logger.info("[CLEANUP] %s: expired %d (TTL %d days)", name, len(d) - len(expired),
+                            RECENT_TITLE_TTL_DAYS)
+            if len(expired) > (MAX_RECENT_TITLES if name == "recent_titles" else MAX_RECENT_IDS):
+                newest = sorted(expired.items(), key=lambda x: x[1], reverse=True)
+                expired = dict(newest[:(MAX_RECENT_TITLES if name == "recent_titles" else MAX_RECENT_IDS)])
+            setattr(self, name, expired)
         now = time.time()
         old = [k for k, v in self.etags.items() if now - (v or {}).get("last_fetch", 0) > 30 * 86400]
         for k in old:
@@ -733,12 +889,15 @@ def tg_send_html(text: str, *, disable_notification: bool = False,
         payload["disable_notification"] = True
     if link_preview is not None:
         payload["link_preview_options"] = link_preview
-    ok, data = tg_api("sendMessage", payload)
+    # v11.2: 30s instead of 10s. A timeout is ambiguous — Telegram may have actually
+    # posted the message while we saw a failure; the entry then stayed pending and was
+    # posted AGAIN on the next run. The longer timeout makes that much less likely.
+    ok, data = tg_api("sendMessage", payload, timeout=30)
     if not ok and "parse entities" in str(data.get("description", "")).lower():
         logger.warning("Telegram rejected the HTML → resending as plain text")
         payload.pop("parse_mode", None)
         payload["text"] = (plain_fallback if plain_fallback is not None else _strip_tags(text))[:TELEGRAM_MAX_LEN]
-        ok, data = tg_api("sendMessage", payload)
+        ok, data = tg_api("sendMessage", payload, timeout=30)
     return ok, data
 
 
@@ -964,13 +1123,16 @@ def resolve_feed(url: str) -> Tuple[Optional[str], str, str, List[Any], str]:
 
 
 def seed_entries(state: State, entries: List[Any]) -> int:
-    """Mark the feed's current posts as seen so a newly added feed doesn't flood the chat."""
+    """Mark the feed's current posts as seen so a newly added feed doesn't flood the chat.
+    (v11.2: also records normalized titles + story IDs, so copies of these posts that
+    arrive later via OTHER feeds are deduped too.)"""
     n = 0
     for e in entries:
         eid = get_entry_id(e)
         if not eid:
             continue
-        state.mark_seen(eid, e.get("link", ""), clean_html(e.get("title", "")))
+        state.mark_seen(eid, e.get("link", ""), clean_html(e.get("title", "")),
+                        str(e.get("summary") or e.get("description") or "")[:3000])
         n += 1
     return n
 
@@ -2134,6 +2296,75 @@ def deserialize_entry(d: Dict[str, Any]) -> Dict[str, Any]:
             "summary": d.get("summary", ""), "description": "",
             "published_parsed": pub, "updated_parsed": None}
 
+
+def dedupe_entries(all_entries: List[Any], state: State) -> Tuple[List[Tuple[str, Any]], Dict[str, int]]:
+    """v11.2: drop entries that are already seen, duplicates of another entry in this
+    batch (same / normalized / fuzzy title, same story identifier) or too old.
+    Returns (candidates, skip-counts)."""
+    title_index = TitleIndex()
+    for nt in state.recent_titles:
+        title_index.add(nt)
+    current_ids: Set[str] = set()
+    current_urls: Set[str] = set()
+    current_titles: Set[str] = set()
+    current_norm_titles: Set[str] = set()
+    current_identifiers: Set[str] = set()
+    candidates: List[Tuple[str, Any]] = []
+    counts = {"seen": 0, "old": 0, "dup": 0}
+
+    for entry in all_entries:
+        entry_id = get_entry_id(entry)
+        if not entry_id:
+            continue
+        if entry_id in state.seen:
+            counts["seen"] += 1
+            continue
+        if entry_id in current_ids:
+            counts["dup"] += 1
+            continue
+        link = entry.get("link", "")
+        norm_link = normalize_url(link) if link else ""
+        if norm_link:
+            if norm_link in state.seen_urls or norm_link in current_urls:
+                counts["dup"] += 1
+                continue
+            current_urls.add(norm_link)
+        title = clean_html(entry.get("title", ""))
+        title_hash = title_hash_of(title)
+        if title_hash:
+            if title_hash in state.seen_titles or title_hash in current_titles:
+                counts["dup"] += 1
+                continue
+            current_titles.add(title_hash)
+        norm_title = normalize_title(title)
+        fuzzy_candidate = len(norm_title) >= MIN_FUZZY_TITLE_LEN
+        if fuzzy_candidate and (norm_title in state.recent_titles
+                                or norm_title in current_norm_titles):
+            counts["dup"] += 1
+            continue
+        ids = extract_identifiers(title)
+        if ids and ((ids & state.recent_ids.keys()) or (ids & current_identifiers)):
+            counts["dup"] += 1
+            continue
+        if fuzzy_candidate:
+            dup_of = title_index.find_duplicate(norm_title)
+            if dup_of:
+                counts["dup"] += 1
+                logger.info("  [DEDUP] fuzzy: '%s' ≈ '%s'", norm_title[:70], dup_of[:70])
+                continue
+        if not is_recent(entry):
+            counts["old"] += 1
+            state.seen[entry_id] = time.time()
+            state.retries.pop(entry_id, None)
+            continue
+        current_ids.add(entry_id)
+        if fuzzy_candidate:
+            current_norm_titles.add(norm_title)
+            title_index.add(norm_title)
+        current_identifiers |= ids
+        candidates.append((entry_id, entry))
+    return candidates, counts
+
 # ============================================================
 # MAIN
 # ============================================================
@@ -2146,7 +2377,7 @@ def main() -> None:
     models_cooldown_run.clear()
 
     logger.info("=" * 70)
-    logger.info("RSS SECURITY NEWS BOT (v11)")
+    logger.info("RSS SECURITY NEWS BOT (v11.2)")
     logger.info("=" * 70)
     logger.info("BOT_TOKEN: %s", "OK" if BOT_TOKEN else "MISSING")
     logger.info("GROQ_API_KEY: %s", "OK" if GROQ_API_KEY else "MISSING")
@@ -2250,43 +2481,10 @@ def main() -> None:
     pending_count = len(pending_entries)
     all_entries: List[Any] = pending_entries + fetched
 
-    candidates: List[Tuple[str, Any]] = []
-    current_ids: Set[str] = set()
-    current_urls: Set[str] = set()
-    current_titles: Set[str] = set()
-    skipped_seen = skipped_old = skipped_duplicate = 0
-
-    for entry in all_entries:
-        entry_id = get_entry_id(entry)
-        if not entry_id:
-            continue
-        if entry_id in state.seen:
-            skipped_seen += 1
-            continue
-        if entry_id in current_ids:
-            skipped_duplicate += 1
-            continue
-        link = entry.get("link", "")
-        norm_link = normalize_url(link) if link else ""
-        if norm_link:
-            if norm_link in state.seen_urls or norm_link in current_urls:
-                skipped_duplicate += 1
-                continue
-            current_urls.add(norm_link)
-        title = clean_html(entry.get("title", ""))
-        title_hash = title_hash_of(title)
-        if title_hash:
-            if title_hash in state.seen_titles or title_hash in current_titles:
-                skipped_duplicate += 1
-                continue
-            current_titles.add(title_hash)
-        if not is_recent(entry):
-            skipped_old += 1
-            state.seen[entry_id] = time.time()
-            state.retries.pop(entry_id, None)
-            continue
-        current_ids.add(entry_id)
-        candidates.append((entry_id, entry))
+    candidates, skip_counts = dedupe_entries(all_entries, state)
+    skipped_seen = skip_counts["seen"]
+    skipped_old = skip_counts["old"]
+    skipped_duplicate = skip_counts["dup"]
 
     logger.info("Candidates: %d | Seen: %d | Old: %d | Dup: %d", len(candidates), skipped_seen, skipped_old, skipped_duplicate)
 
@@ -2328,7 +2526,8 @@ def main() -> None:
     total = len(candidates)
 
     def resolve(entry_id: str, entry: Any) -> None:
-        state.mark_seen(entry_id, entry.get("link", ""), clean_html(entry.get("title", "")))
+        state.mark_seen(entry_id, entry.get("link", ""), clean_html(entry.get("title", "")),
+                        str(entry.get("summary") or entry.get("description") or "")[:3000])
         state.retries.pop(entry_id, None)
         resolved.add(entry_id)
 
