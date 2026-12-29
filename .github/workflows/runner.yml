@@ -20,6 +20,10 @@ jobs:
       # history on every run, and every run adds a commit that rewrites seen_ids.json.
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # A queued run must see the state committed by the previous run, not the
+          # commit that was current when it was triggered (that caused re-posts).
+          ref: ${{ github.ref_name }}
 
       - name: Setup Python
         uses: actions/setup-python@v5
