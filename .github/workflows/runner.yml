@@ -35,6 +35,8 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run RSS Bot
+        # v11.3: the step must end by itself, so the state-saving step always runs.
+        timeout-minutes: 78
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}

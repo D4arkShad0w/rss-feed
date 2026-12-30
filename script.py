@@ -163,6 +163,33 @@ MAX_RECENT_IDS = 1500
 VARIANT_SKIP_AFTER_FAILS = 3          # stop trying URL variants for feeds failing this many runs
 HEALTH_WARN_AFTER_FAILS = 5           # warn in the status message after this many failed runs
 
+# ==================== v11.3 anti-duplicate ====================
+SENT_TTL_DAYS = _env_int("SENT_TTL_DAYS", 45)
+INFLIGHT_TTL_SECONDS = _env_int("INFLIGHT_TTL_SECONDS", 6 * 3600)
+MAX_SENT_KEYS = _env_int("MAX_SENT_KEYS", 120000)
+RUN_TIME_BUDGET = _env_int("RUN_TIME_BUDGET", 70 * 60)   # seconds per run (GitHub kills at 90)
+
+# containment: one copy has an extra suffix -> Jaccard drops, containment stays high
+FUZZY_CONTAINMENT_THRESHOLD = 0.85
+FUZZY_CONTAINMENT_MIN_TOKENS = 3
+FUZZY_CONTAINMENT_MIN_SHARED = 3
+
+# dynamic suffixes a source adds on every crawl: "(40c3)", "（12）", "[1/3]", "| Site", " - Site"
+_DYNAMIC_ID_SUFFIX_RE = re.compile(
+    r"\s*[\(\[（【]\s*(?:[0-9a-f]{3,12}|\d{1,6})\s*[\)\]）】]\s*$", re.IGNORECASE)
+_TRAILING_DASH_SOURCE_RE = re.compile(r"\s+[-–—:：]\s+[^\s].{0,40}$")
+_EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200d]")
+_FOLD_PUNCT_RE = re.compile(r"[^\w\u0600-\u06FF\u3400-\u9fff]+")
+
+# query parameters that change on every crawl / share and never identify the article
+_VOLATILE_QUERY = {
+    "chksm", "scene", "srcid", "sharer_sharetime", "sharer_shareid", "isappinstalled",
+    "exportkey", "poc_token", "mpshare", "pass_ticket", "spm", "share_token", "from",
+    "_hsenc", "_hsmi", "utm_source", "utm_medium", "utm_campaign", "fbclid", "gclid", "ref",
+}
+# ==============================================================
+
+
 AUTO_DELETE_DELAY = _env_int("AUTO_DELETE_DELAY", 120)   # 0 = keep status messages
 SEED_NEW_FEEDS = os.getenv("SEED_NEW_FEEDS", "1").strip() != "0"
 
@@ -576,20 +603,96 @@ _STOPWORDS = _EN_STOPWORDS | _FA_STOPWORDS
 
 
 def normalize_title(title: str) -> str:
-    """Aggressive normalization for duplicate detection (NOT for display):
-    unescape HTML, unify Arabic/Persian letters, drop diacritics/invisible marks,
-    strip a trailing "| SiteName" suffix, casefold, collapse whitespace."""
+    """Aggressive normalization for duplicate detection (NOT for display): unescape HTML,
+    unify Arabic/Persian letters, drop diacritics / invisible marks / emojis, strip the dynamic
+    suffixes a source adds on every crawl ("(40c3)", "| SiteName", " - SiteName", "【...】"),
+    casefold and fold punctuation."""
     t = clean_html(title or "")
     if not t:
         return ""
     t = _DIACRITICS_RE.sub("", t)
     t = t.translate(_ARABIC_MAP)
-    t = _TRAILING_SOURCE_RE.sub("", t)
-    t = re.sub(r"【[^】]{0,40}】", " ", t)   # 【风险通告】-style tag noise (incl. content)
-    t = t.replace("「", " ").replace("」", " ")
     t = _INVISIBLE_RE.sub("", t)
+    t = _EMOJI_RE.sub(" ", t)
+    for _ in range(4):
+        before = t
+        t = _DYNAMIC_ID_SUFFIX_RE.sub("", t)               # «(40c3)», «（12）», «[1/3]»
+        t = _TRAILING_SOURCE_RE.sub("", t)                 # «| SiteName»
+        m = _TRAILING_DASH_SOURCE_RE.search(t)             # « - SiteName»
+        if m and len(m.group(0).split()) <= 3 and not re.search(r"\d", m.group(0)):
+            t = t[:m.start()]
+        t = re.sub(r"【[^】]{0,40}】", " ", t)
+        t = re.sub(r"\[[^\]]{0,40}\]", " ", t)
+        if t == before:
+            break
+    t = (t.replace("「", " ").replace("」", " ")
+          .replace("《", " ").replace("》", " "))
     t = t.casefold()
-    return _WS_RE.sub(" ", t).strip(" .:;!,、，。")
+    t = _FOLD_PUNCT_RE.sub(" ", t)
+    return _WS_RE.sub(" ", t).strip()
+
+
+def canonical_link(url: str) -> str:
+    """Stable form of a URL for duplicate detection: keeps the parameters that identify the
+    article, drops the ones that change on every crawl / share (WeChat, Sogou, utm_*, ...)."""
+    if not url:
+        return ""
+    n = normalize_url(url)
+    try:
+        p = urlparse(n)
+    except Exception:
+        return n
+    host = (p.hostname or "").lower()
+    query = []
+    for item in (p.query or "").split("&"):
+        if not item:
+            continue
+        k, _sep, _v = item.partition("=")
+        if not k:
+            query.append(item)
+            continue
+        if host.endswith("mp.weixin.qq.com"):
+            if k in ("__biz", "mid", "idx", "sn"):
+                query.append(item)
+            continue
+        if "sogou.com" in host:
+            continue
+        if k.lower() not in _VOLATILE_QUERY:
+            query.append(item)
+    base = f"{p.scheme}://{p.netloc}{p.path}"
+    if "sogou.com" in host:
+        return base
+    return base + ("?" + "&".join(query) if query else "")
+
+
+def _needs_canonical_key(url: str) -> bool:
+    """Only URLs whose normalized form is not enough (session tokens / mirrors) get a stored key."""
+    low = (url or "").lower()
+    return "mp.weixin.qq.com" in low or "sogou.com" in low
+
+
+def story_fingerprint(title: str) -> str:
+    """Stable fingerprint of the STORY: independent of "(40c3)", the site name, emojis and the
+    feed GUID. 16 hex chars — small enough to keep 100k of them in the state file."""
+    nt = normalize_title(title)
+    if len(nt) < MIN_TITLE_DEDUP_LEN:
+        return ""
+    return hashlib.sha1(nt.encode("utf-8")).hexdigest()[:16]
+
+
+def story_keys(entry_id: str, link: str, title: str,
+               extra_links: Tuple[str, ...] = ()) -> Set[str]:
+    """Canonical identity keys of one entry, used by the claim / posted map."""
+    keys: Set[str] = set()
+    fp = story_fingerprint(title)
+    if fp:
+        keys.add("fp:" + fp)
+    for l in (link, *extra_links):
+        if l and _needs_canonical_key(l):
+            c = canonical_link(l)
+            if c:
+                keys.add("u:" + c)
+    return keys
 
 
 def title_tokens(norm_title: str) -> Set[str]:
@@ -625,6 +728,8 @@ def extract_identifiers(title: str) -> Set[str]:
 class TitleIndex:
     """In-memory token index over normalized titles for fast fuzzy duplicate lookup."""
 
+    MIN_TOKENS = 2                       # was 3: short Persian/Chinese titles were never matched
+
     def __init__(self) -> None:
         self._tokens: Dict[str, Set[str]] = {}
         self._inv: Dict[str, Set[str]] = {}
@@ -633,7 +738,7 @@ class TitleIndex:
         if not norm_title or norm_title in self._tokens:
             return
         toks = title_tokens(norm_title)
-        if len(toks) < 3:                      # too generic — never match fuzzily
+        if len(toks) < self.MIN_TOKENS:
             return
         self._tokens[norm_title] = toks
         for t in toks:
@@ -641,7 +746,7 @@ class TitleIndex:
 
     def find_duplicate(self, norm_title: str) -> Optional[str]:
         toks = title_tokens(norm_title)
-        if len(toks) < 3:
+        if len(toks) < self.MIN_TOKENS:
             return None
         counts: Dict[str, int] = {}
         for t in toks:
@@ -652,7 +757,16 @@ class TitleIndex:
             if not other:
                 continue
             union = len(toks) + len(other) - shared
-            if union and shared >= FUZZY_MIN_SHARED_TOKENS and shared / union >= FUZZY_TITLE_THRESHOLD:
+            if not union:
+                continue
+            jaccard = shared / union
+            containment = shared / min(len(toks), len(other))
+            if shared >= FUZZY_MIN_SHARED_TOKENS and jaccard >= FUZZY_TITLE_THRESHOLD:
+                return key
+            if (shared >= FUZZY_CONTAINMENT_MIN_SHARED
+                    and len(toks) >= FUZZY_CONTAINMENT_MIN_TOKENS
+                    and len(other) >= FUZZY_CONTAINMENT_MIN_TOKENS
+                    and containment >= FUZZY_CONTAINMENT_THRESHOLD):
                 return key
         return None
 
@@ -671,6 +785,8 @@ class State:
     defaults_applied: Dict[str, float] = field(default_factory=dict)       # DEFAULT_FEEDS already offered
     recent_titles: Dict[str, float] = field(default_factory=dict)          # normalized title -> ts (v11.2)
     recent_ids: Dict[str, float] = field(default_factory=dict)             # CVE/GHSA/... -> ts (v11.2)
+    seen_keys: Dict[str, float] = field(default_factory=dict)              # "fp:..." / "u:..." -> ts (v11.3)
+    inflight: Dict[str, float] = field(default_factory=dict)               # claimed right before send (v11.3)
 
     @staticmethod
     def _as_dict(value: Any) -> Dict:
@@ -703,6 +819,8 @@ class State:
             defaults_applied=cls._as_dict(data.get("defaults_applied")),
             recent_titles=cls._as_dict(data.get("recent_titles")),
             recent_ids=cls._as_dict(data.get("recent_ids")),
+            seen_keys=cls._as_dict(data.get("seen_keys")),
+            inflight=cls._as_dict(data.get("inflight")),
         )
 
     def save(self, path: str = STATE_FILE) -> None:
@@ -716,6 +834,7 @@ class State:
                 "feed_health": self.feed_health, "tg_offset": self.tg_offset,
                 "feed_alias": self.feed_alias, "defaults_applied": ints(self.defaults_applied),
                 "recent_titles": self.recent_titles, "recent_ids": self.recent_ids,
+                "seen_keys": ints(self.seen_keys), "inflight": ints(self.inflight),
             }
             temp = path + ".tmp"
             with open(temp, "w", encoding="utf-8") as f:
@@ -724,13 +843,55 @@ class State:
         except Exception as e:
             logger.error("State save error: %s", e)
 
+    # ---------- v11.3: claim  →  sendMessage  →  confirm ----------
+
+    def is_posted(self, keys: Set[str]) -> Optional[str]:
+        for k in keys:
+            if k in self.seen_keys:
+                return "sent:" + k
+            if k in self.inflight:
+                return "inflight:" + k
+        return None
+
+    def claim(self, keys: Set[str]) -> bool:
+        """Call BEFORE sendMessage: if the entry is free, claim it and write it to disk at once,
+        so a run that is killed while sending leaves a trace that the next run can see."""
+        hit = self.is_posted(keys)
+        if hit:
+            logger.info("[CLAIM] skip — already %s", hit)
+            return False
+        now = time.time()
+        for k in keys:
+            self.inflight[k] = now
+        self.save()
+        return True
+
+    def confirm(self, keys: Set[str]) -> None:
+        now = time.time()
+        for k in keys:
+            self.inflight.pop(k, None)
+            self.seen_keys[k] = now
+        self.save()
+
+    def release(self, keys: Set[str]) -> None:
+        """Send clearly failed -> let the next run try again."""
+        for k in keys:
+            self.inflight.pop(k, None)
+        self.save()
+
     def mark_seen(self, entry_id: str, link: str, title: str,
-                  summary: str = "", when: Optional[float] = None) -> None:
+                  summary: str = "", when: Optional[float] = None,
+                  extra_links: Tuple[str, ...] = ()) -> None:
         when = when or time.time()
         if entry_id:
             self.seen[entry_id] = when
-        if link:
-            self.seen_urls[normalize_url(link)] = when
+        for l in (link, *extra_links):
+            if not l:
+                continue
+            self.seen_urls[normalize_url(l)] = when
+            c = canonical_link(l)
+            if c:
+                self.seen_urls[c] = when
         th = title_hash_of(title)
         if th:
             self.seen_titles[th] = when
@@ -739,8 +900,21 @@ class State:
             self.recent_titles[nt] = when
         for sid in extract_identifiers(title):
             self.recent_ids[sid] = when
+        for k in story_keys(entry_id, link, title, extra_links):
+            self.seen_keys[k] = when
 
     def cleanup(self) -> None:
+        # v11.3: an entry still "claimed" when a NEW run starts means the previous run died
+        # between claim() and confirm()/release(). Telegram most likely already has the message,
+        # so promote it to "sent" instead of posting it a second time.
+        if self.inflight:
+            promoted = 0
+            for k, ts in self.inflight.items():
+                self.seen_keys.setdefault(k, ts)
+                promoted += 1
+            logger.info("[CLEANUP] inflight: %d leftover claim(s) promoted to sent", promoted)
+            self.inflight = {}
+
         def cap(d: Dict, name: str) -> Dict:
             if len(d) > MAX_STATE_SIZE:
                 items = sorted(d.items(), key=lambda x: x[1], reverse=True)
@@ -757,10 +931,18 @@ class State:
             if len(expired) < len(d):
                 logger.info("[CLEANUP] %s: expired %d (TTL %d days)", name, len(d) - len(expired),
                             RECENT_TITLE_TTL_DAYS)
-            if len(expired) > (MAX_RECENT_TITLES if name == "recent_titles" else MAX_RECENT_IDS):
+            limit = MAX_RECENT_TITLES if name == "recent_titles" else MAX_RECENT_IDS
+            if len(expired) > limit:
                 newest = sorted(expired.items(), key=lambda x: x[1], reverse=True)
-                expired = dict(newest[:(MAX_RECENT_TITLES if name == "recent_titles" else MAX_RECENT_IDS)])
+                expired = dict(newest[:limit])
             setattr(self, name, expired)
+        # --- v11.3: story fingerprints ---
+        cutoff_keys = time.time() - SENT_TTL_DAYS * 86400
+        self.seen_keys = {k: v for k, v in self.seen_keys.items() if v > cutoff_keys}
+        if len(self.seen_keys) > MAX_SENT_KEYS:
+            newest = sorted(self.seen_keys.items(), key=lambda x: x[1], reverse=True)
+            self.seen_keys = dict(newest[:MAX_SENT_KEYS])
+            logger.info("[CLEANUP] seen_keys: capped to %d", MAX_SENT_KEYS)
         now = time.time()
         old = [k for k, v in self.etags.items() if now - (v or {}).get("last_fetch", 0) > 30 * 86400]
         for k in old:
@@ -773,6 +955,10 @@ class State:
         if len(self.pending) > MAX_PENDING:
             newest = sorted(self.pending.items(), key=lambda kv: kv[1].get("pub") or [0], reverse=True)
             self.pending = dict(newest[:MAX_PENDING])
+
+
+# live state, handed to process_entry() so it can claim an entry BEFORE sending (v11.3)
+_STATE: Optional["State"] = None
 
 # ============================================================
 # TEXT CLEANING + MARKDOWN → HTML + RTL
@@ -2269,11 +2455,24 @@ def process_entry(entry: Any, index: int, total: int) -> Dict[str, str]:
     title_fa, analysis = result
     final_title = title_fa if title_fa else title
 
+    # ---- v11.3: claim BEFORE sendMessage so a killed run can never post it twice ----
+    entry_id = get_entry_id(entry) or ""
+    final_keys = (story_keys(entry_id, entry.get("link", ""), title)
+                  | story_keys(entry_id, link, title))   # link may already be the recovered WeChat URL
+    st = _STATE
+    if st is not None and not st.claim(final_keys):
+        logger.info("  [RESULT] duplicate — already posted/claimed, skipping")
+        return {"status": "sent"}                        # treated as resolved
     success = send_telegram(title=final_title, analysis=analysis, link=link, source=source)
     if not success:
+        if st is not None:
+            st.release(final_keys)
         logger.info("  [RESULT] Telegram failed.")
         return {"status": "retry"}
+    if st is not None:
+        st.confirm(final_keys)
     return {"status": "sent"}
+
 
 # ============================================================
 # PENDING QUEUE (deferred / failed entries survive until the next run)
@@ -2298,9 +2497,9 @@ def deserialize_entry(d: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def dedupe_entries(all_entries: List[Any], state: State) -> Tuple[List[Tuple[str, Any]], Dict[str, int]]:
-    """v11.2: drop entries that are already seen, duplicates of another entry in this
-    batch (same / normalized / fuzzy title, same story identifier) or too old.
-    Returns (candidates, skip-counts)."""
+    """v11.3: drop entries that are already seen or already posted (story fingerprint, claim map,
+    GUID, canonical + normalized URL, title hash, normalized title, story identifier), duplicates
+    of another entry in this batch, or too old.  Returns (candidates, skip-counts)."""
     title_index = TitleIndex()
     for nt in state.recent_titles:
         title_index.add(nt)
@@ -2309,6 +2508,7 @@ def dedupe_entries(all_entries: List[Any], state: State) -> Tuple[List[Tuple[str
     current_titles: Set[str] = set()
     current_norm_titles: Set[str] = set()
     current_identifiers: Set[str] = set()
+    current_keys: Set[str] = set()                       # v11.3
     candidates: List[Tuple[str, Any]] = []
     counts = {"seen": 0, "old": 0, "dup": 0}
 
@@ -2319,17 +2519,34 @@ def dedupe_entries(all_entries: List[Any], state: State) -> Tuple[List[Tuple[str
         if entry_id in state.seen:
             counts["seen"] += 1
             continue
+        link = entry.get("link", "")
+        title = clean_html(entry.get("title", ""))
+
+        # --- v11.3: strongest gate first: story fingerprint + claimed/sent map ---
+        keys = story_keys(entry_id, link, title)
+        hit = state.is_posted(keys)
+        if hit:
+            counts["dup"] += 1
+            logger.info("  [DEDUP] %s already posted/claimed: %s", hit, title[:70])
+            continue
+        if keys & current_keys:
+            counts["dup"] += 1
+            logger.info("  [DEDUP] same story twice in this batch: %s", title[:70])
+            continue
+
         if entry_id in current_ids:
             counts["dup"] += 1
             continue
-        link = entry.get("link", "")
         norm_link = normalize_url(link) if link else ""
+        can_link = canonical_link(link) if link else ""
         if norm_link:
-            if norm_link in state.seen_urls or norm_link in current_urls:
+            if (norm_link in state.seen_urls or norm_link in current_urls
+                    or (can_link and (can_link in state.seen_urls or can_link in current_urls))):
                 counts["dup"] += 1
                 continue
             current_urls.add(norm_link)
-        title = clean_html(entry.get("title", ""))
+            if can_link:
+                current_urls.add(can_link)
         title_hash = title_hash_of(title)
         if title_hash:
             if title_hash in state.seen_titles or title_hash in current_titles:
@@ -2358,12 +2575,14 @@ def dedupe_entries(all_entries: List[Any], state: State) -> Tuple[List[Tuple[str
             state.retries.pop(entry_id, None)
             continue
         current_ids.add(entry_id)
+        current_keys |= keys                              # v11.3
         if fuzzy_candidate:
             current_norm_titles.add(norm_title)
             title_index.add(norm_title)
         current_identifiers |= ids
         candidates.append((entry_id, entry))
     return candidates, counts
+
 
 # ============================================================
 # MAIN
@@ -2377,7 +2596,7 @@ def main() -> None:
     models_cooldown_run.clear()
 
     logger.info("=" * 70)
-    logger.info("RSS SECURITY NEWS BOT (v11.2)")
+    logger.info("RSS SECURITY NEWS BOT (v11.3)")
     logger.info("=" * 70)
     logger.info("BOT_TOKEN: %s", "OK" if BOT_TOKEN else "MISSING")
     logger.info("GROQ_API_KEY: %s", "OK" if GROQ_API_KEY else "MISSING")
@@ -2390,6 +2609,10 @@ def main() -> None:
         tg_send_html("❌ " + _e(str(e)) + "\nاجرا برای جلوگیری از ارسال تکراری متوقف شد.")
         return
     state.cleanup()
+
+    # v11.3: hand the live state to process_entry() so it can claim BEFORE sending
+    global _STATE
+    _STATE = state
 
     # 1) Telegram commands (/add /remove /list /export) — before fetching, so new feeds count immediately
     if BOT_TOKEN and CHAT_ID:
@@ -2530,6 +2753,7 @@ def main() -> None:
                         str(entry.get("summary") or entry.get("description") or "")[:3000])
         state.retries.pop(entry_id, None)
         resolved.add(entry_id)
+        flush()          # v11.3: persist after every resolved item (was: only every 10)
 
     def register_failure(entry_id: str, entry: Any) -> None:
         count = state.retries.get(entry_id, 0) + 1
@@ -2540,6 +2764,11 @@ def main() -> None:
             state.retries[entry_id] = count
 
     for index, (entry_id, entry) in enumerate(candidates, start=1):
+        # v11.3: stop before GitHub kills the job — remaining entries stay queued
+        if RUN_TIME_BUDGET and (time.time() - start) > RUN_TIME_BUDGET:
+            logger.warning("Time budget (%ds) reached — remaining entries stay queued.",
+                           RUN_TIME_BUDGET)
+            break
         try:
             result = process_entry(entry, index, total)
             status = result.get("status")
