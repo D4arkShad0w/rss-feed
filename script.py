@@ -1,7 +1,26 @@
 """
-RSS Security News Bot - v11.2
+RSS Security News Bot - v11.4
 =============================
 Based on v10 (Persian prompts, filters, RTL fix, model fail-over are unchanged).
+
+What's new in v11.4 (duplicate-post fixes, round 2)
+---------------------------------------------------
+* URL story identifiers: the talk/event id (e.g. "40c3-3445"), YouTube video id, arXiv id
+  and CVE ids are now extracted from the LINK (not only the title) and stored as
+  claim/seen keys — the same story uploaded per language/format (different GUID + URL)
+  can no longer be posted twice.
+* Entity-level fuzzy matching: >= 3 shared "strong" tokens (proper nouns, numbers/IDs,
+  long words) now count as the same story even when the overall Jaccard similarity is
+  far below the old threshold. Catches e.g. "hacker stole gemini 4 hydrogen and carbon
+  code ..." vs "google says attacker copied gemini 4 hydrogen and carbon code".
+* Dedup on the AI-generated (Persian) title: new state map `recent_fa_titles` (TTL 14
+  days, capped). The same story arriving with a different feed title produced almost the
+  same Persian post — it is now detected after the analysis and skipped. Persian/English
+  cross-language reposts (e.g. a Chinese feed + an English feed) are caught this way too,
+  because the Persian titles share the entity names.
+* Telegram sendMessage failures are no longer released for retry: a timeout is ambiguous
+  (Telegram may have already posted the message), so the claim is kept and promoted to
+  "sent" by the next run. No more exact duplicate posts after a timed-out send.
 
 What's new in v11.2 (duplicate-post fixes)
 ------------------------------------------
@@ -173,6 +192,7 @@ RUN_TIME_BUDGET = _env_int("RUN_TIME_BUDGET", 70 * 60)   # seconds per run (GitH
 FUZZY_CONTAINMENT_THRESHOLD = 0.85
 FUZZY_CONTAINMENT_MIN_TOKENS = 3
 FUZZY_CONTAINMENT_MIN_SHARED = 3
+FUZZY_STRONG_SHARED = 3                # v11.4: >=3 shared strong tokens (entities/numbers) = same story
 
 # dynamic suffixes a source adds on every crawl: "(40c3)", "（12）", "[1/3]", "| Site", " - Site"
 _DYNAMIC_ID_SUFFIX_RE = re.compile(
@@ -682,16 +702,22 @@ def story_fingerprint(title: str) -> str:
 
 def story_keys(entry_id: str, link: str, title: str,
                extra_links: Tuple[str, ...] = ()) -> Set[str]:
-    """Canonical identity keys of one entry, used by the claim / posted map."""
+    """Canonical identity keys of one entry, used by the claim / posted map.
+    v11.4: also includes story identifiers extracted from the URLs (talk/event id,
+    YouTube video id, arXiv id, CVE), so the same story published per language/format
+    (different GUID + URL, same id) is recognised as one story."""
     keys: Set[str] = set()
     fp = story_fingerprint(title)
     if fp:
         keys.add("fp:" + fp)
     for l in (link, *extra_links):
-        if l and _needs_canonical_key(l):
+        if not l:
+            continue
+        if _needs_canonical_key(l):
             c = canonical_link(l)
             if c:
                 keys.add("u:" + c)
+        keys |= extract_url_identifiers(l)
     return keys
 
 
@@ -725,6 +751,48 @@ def extract_identifiers(title: str) -> Set[str]:
     return out
 
 
+# ---- v11.4: story identifiers that live in the URL, not in the title -----------------
+_URL_TALK_ID_RE = re.compile(r"(?<![\w-])([a-z0-9]{2,12}-\d{2,6})(?!\d)", re.IGNORECASE)
+_URL_YT_RE = re.compile(
+    r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:[^#]*&)?v=|shorts/|embed/|live/))([\w-]{11})",
+    re.IGNORECASE)
+_URL_ARXIV_RE = re.compile(r"arxiv\.org/(?:abs|pdf)/([0-9]{4}\.[0-9]{4,5})(?:v\d+)?", re.IGNORECASE)
+_URL_CVE_RE = re.compile(r"(CVE-\d{4}-\d{4,8})", re.IGNORECASE)
+
+
+def extract_url_identifiers(url: str) -> Set[str]:
+    """Identifiers of the STORY hidden in the link: e.g. media.ccc.de uploads the same talk
+    as several files (…40c3-3445-eng…, …40c3-3445-fra…) with different GUIDs/URLs — the
+    talk id "40c3-3445" is shared by all of them. Talk ids are only honoured on ccc.de
+    hosts to avoid false merges on other sites."""
+    out: Set[str] = set()
+    if not url:
+        return out
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return out
+    if host.endswith("ccc.de"):
+        for m in _URL_TALK_ID_RE.finditer(urlparse(url).path):
+            out.add("tid:" + m.group(1).lower())
+    m = _URL_YT_RE.search(url)
+    if m:
+        out.add("yt:" + m.group(1).lower())
+    m = _URL_ARXIV_RE.search(url)
+    if m:
+        out.add("arxiv:" + m.group(1))
+    for m in _URL_CVE_RE.finditer(url):
+        out.add(m.group(1).upper())
+    return out
+
+
+def _strong_tokens(toks: Set[str]) -> Set[str]:
+    """Tokens that carry identity: entities, long words, numbers/IDs. Short filler words
+    ("bug", "says", "new") are excluded, so two headlines about the same story match on
+    the names that matter while unrelated headlines do not."""
+    return {t for t in toks if any(c.isdigit() for c in t) or len(t) >= 4}
+
+
 class TitleIndex:
     """In-memory token index over normalized titles for fast fuzzy duplicate lookup."""
 
@@ -732,6 +800,7 @@ class TitleIndex:
 
     def __init__(self) -> None:
         self._tokens: Dict[str, Set[str]] = {}
+        self._strong: Dict[str, Set[str]] = {}
         self._inv: Dict[str, Set[str]] = {}
 
     def add(self, norm_title: str) -> None:
@@ -741,6 +810,7 @@ class TitleIndex:
         if len(toks) < self.MIN_TOKENS:
             return
         self._tokens[norm_title] = toks
+        self._strong[norm_title] = _strong_tokens(toks)
         for t in toks:
             self._inv.setdefault(t, set()).add(norm_title)
 
@@ -752,6 +822,7 @@ class TitleIndex:
         for t in toks:
             for key in self._inv.get(t, ()):
                 counts[key] = counts.get(key, 0) + 1
+        strong = _strong_tokens(toks)
         for key, shared in counts.items():
             other = self._tokens.get(key)
             if not other:
@@ -767,6 +838,11 @@ class TitleIndex:
                     and len(toks) >= FUZZY_CONTAINMENT_MIN_TOKENS
                     and len(other) >= FUZZY_CONTAINMENT_MIN_TOKENS
                     and containment >= FUZZY_CONTAINMENT_THRESHOLD):
+                return key
+            # v11.4: entity-level match — the same story reworded by another source keeps
+            # its proper nouns / numbers / ids ("gemini", "google", "hydrogen", CVE-…)
+            s_other = self._strong.get(key)
+            if s_other and len(strong & s_other) >= FUZZY_STRONG_SHARED:
                 return key
         return None
 
@@ -784,7 +860,9 @@ class State:
     feed_alias: Dict[str, str] = field(default_factory=dict)               # feed url -> variant URL that worked
     defaults_applied: Dict[str, float] = field(default_factory=dict)       # DEFAULT_FEEDS already offered
     recent_titles: Dict[str, float] = field(default_factory=dict)          # normalized title -> ts (v11.2)
+    recent_fa_titles: Dict[str, float] = field(default_factory=dict)       # v11.4: normalized AI (Persian) title -> ts
     recent_ids: Dict[str, float] = field(default_factory=dict)             # CVE/GHSA/... -> ts (v11.2)
+    fa_index: TitleIndex = field(default_factory=TitleIndex, init=False, repr=False, compare=False)  # v11.4
     seen_keys: Dict[str, float] = field(default_factory=dict)              # "fp:..." / "u:..." -> ts (v11.3)
     inflight: Dict[str, float] = field(default_factory=dict)               # claimed right before send (v11.3)
 
@@ -818,6 +896,7 @@ class State:
             feed_alias=cls._as_dict(data.get("feed_alias")),
             defaults_applied=cls._as_dict(data.get("defaults_applied")),
             recent_titles=cls._as_dict(data.get("recent_titles")),
+            recent_fa_titles=cls._as_dict(data.get("recent_fa_titles")),
             recent_ids=cls._as_dict(data.get("recent_ids")),
             seen_keys=cls._as_dict(data.get("seen_keys")),
             inflight=cls._as_dict(data.get("inflight")),
@@ -834,6 +913,7 @@ class State:
                 "feed_health": self.feed_health, "tg_offset": self.tg_offset,
                 "feed_alias": self.feed_alias, "defaults_applied": ints(self.defaults_applied),
                 "recent_titles": self.recent_titles, "recent_ids": self.recent_ids,
+                "recent_fa_titles": ints(self.recent_fa_titles),
                 "seen_keys": ints(self.seen_keys), "inflight": ints(self.inflight),
             }
             temp = path + ".tmp"
@@ -903,6 +983,36 @@ class State:
         for k in story_keys(entry_id, link, title, extra_links):
             self.seen_keys[k] = when
 
+    # ---------- v11.4: dedup on the AI-generated (Persian) title ----------
+    def rebuild_fa_index(self) -> None:
+        idx = TitleIndex()
+        for t in self.recent_fa_titles:
+            idx.add(t)
+        self.fa_index = idx
+
+    def __post_init__(self) -> None:
+        self.rebuild_fa_index()
+
+    def mark_fa_title(self, fa_title: str, when: Optional[float] = None) -> None:
+        """Record the Persian title the bot actually posted (plus its CVE/GHSA ids), so the
+        same story republished by another feed under a different title is skipped after
+        analysis instead of being posted again."""
+        when = when or time.time()
+        nt = normalize_title(fa_title)
+        if len(nt) >= MIN_FUZZY_TITLE_LEN:
+            self.recent_fa_titles[nt] = when
+            self.fa_index.add(nt)
+        for sid in extract_identifiers(fa_title):
+            self.recent_ids[sid] = when
+
+    def fa_dup_of(self, fa_title: str) -> Optional[str]:
+        nt = normalize_title(fa_title)
+        if len(nt) < MIN_FUZZY_TITLE_LEN:
+            return None
+        if nt in self.recent_fa_titles:
+            return nt
+        return self.fa_index.find_duplicate(nt)
+
     def cleanup(self) -> None:
         # v11.3: an entry still "claimed" when a NEW run starts means the previous run died
         # between claim() and confirm()/release(). Telegram most likely already has the message,
@@ -925,13 +1035,13 @@ class State:
         self.seen_urls = cap(self.seen_urls, "seen_urls")
         self.seen_titles = cap(self.seen_titles, "seen_titles")
         cutoff = time.time() - RECENT_TITLE_TTL_DAYS * 86400
-        for name in ("recent_titles", "recent_ids"):
+        for name in ("recent_titles", "recent_fa_titles", "recent_ids"):
             d: Dict[str, float] = getattr(self, name)
             expired = {k: v for k, v in d.items() if v > cutoff}
             if len(expired) < len(d):
                 logger.info("[CLEANUP] %s: expired %d (TTL %d days)", name, len(d) - len(expired),
                             RECENT_TITLE_TTL_DAYS)
-            limit = MAX_RECENT_TITLES if name == "recent_titles" else MAX_RECENT_IDS
+            limit = MAX_RECENT_IDS if name == "recent_ids" else MAX_RECENT_TITLES
             if len(expired) > limit:
                 newest = sorted(expired.items(), key=lambda x: x[1], reverse=True)
                 expired = dict(newest[:limit])
@@ -955,6 +1065,7 @@ class State:
         if len(self.pending) > MAX_PENDING:
             newest = sorted(self.pending.items(), key=lambda kv: kv[1].get("pub") or [0], reverse=True)
             self.pending = dict(newest[:MAX_PENDING])
+        self.rebuild_fa_index()   # v11.4: pruned lists -> rebuild the in-memory index
 
 
 # live state, handed to process_entry() so it can claim an entry BEFORE sending (v11.3)
@@ -2454,24 +2565,34 @@ def process_entry(entry: Any, index: int, total: int) -> Dict[str, str]:
 
     title_fa, analysis = result
     final_title = title_fa if title_fa else title
+    st = _STATE
+
+    # ---- v11.4: dedup on the AI (Persian) title. The same story republished by another
+    # source under a different feed title produces almost the same Persian post — skip it. ----
+    if st is not None and title_fa:
+        fa_dup = st.fa_dup_of(title_fa)
+        if fa_dup:
+            logger.info("  [DEDUP-FA] '%s' ≈ '%s' — same story, skipping",
+                        title_fa[:70], fa_dup[:70])
+            return {"status": "dup_fa", "fa_title": title_fa}
 
     # ---- v11.3: claim BEFORE sendMessage so a killed run can never post it twice ----
     entry_id = get_entry_id(entry) or ""
     final_keys = (story_keys(entry_id, entry.get("link", ""), title)
                   | story_keys(entry_id, link, title))   # link may already be the recovered WeChat URL
-    st = _STATE
     if st is not None and not st.claim(final_keys):
         logger.info("  [RESULT] duplicate — already posted/claimed, skipping")
-        return {"status": "sent"}                        # treated as resolved
+        return {"status": "sent", "fa_title": title_fa}  # treated as resolved
     success = send_telegram(title=final_title, analysis=analysis, link=link, source=source)
     if not success:
-        if st is not None:
-            st.release(final_keys)
-        logger.info("  [RESULT] Telegram failed.")
-        return {"status": "retry"}
+        # v11.4: do NOT release the claim. A failed sendMessage is ambiguous — Telegram may
+        # have actually posted the message, and posting it again is worse than losing it.
+        # The claim is promoted to "sent" by the next run's cleanup().
+        logger.info("  [RESULT] Telegram failed — assuming delivered, not reposting.")
+        return {"status": "send_failed", "fa_title": final_title}
     if st is not None:
         st.confirm(final_keys)
-    return {"status": "sent"}
+    return {"status": "sent", "fa_title": final_title}
 
 
 # ============================================================
@@ -2596,7 +2717,7 @@ def main() -> None:
     models_cooldown_run.clear()
 
     logger.info("=" * 70)
-    logger.info("RSS SECURITY NEWS BOT (v11.3)")
+    logger.info("RSS SECURITY NEWS BOT (v11.4)")
     logger.info("=" * 70)
     logger.info("BOT_TOKEN: %s", "OK" if BOT_TOKEN else "MISSING")
     logger.info("GROQ_API_KEY: %s", "OK" if GROQ_API_KEY else "MISSING")
@@ -2746,11 +2867,14 @@ def main() -> None:
     send_status_message(status_msg)
 
     sent = rejected = failed = 0
+    dup_fa = send_failed = 0
     total = len(candidates)
 
-    def resolve(entry_id: str, entry: Any) -> None:
+    def resolve(entry_id: str, entry: Any, fa_title: str = "") -> None:
         state.mark_seen(entry_id, entry.get("link", ""), clean_html(entry.get("title", "")),
                         str(entry.get("summary") or entry.get("description") or "")[:3000])
+        if fa_title:
+            state.mark_fa_title(fa_title)   # v11.4: remember what we actually posted
         state.retries.pop(entry_id, None)
         resolved.add(entry_id)
         flush()          # v11.3: persist after every resolved item (was: only every 10)
@@ -2772,12 +2896,16 @@ def main() -> None:
         try:
             result = process_entry(entry, index, total)
             status = result.get("status")
-            if status in ("sent", "rejected"):
+            if status in ("sent", "rejected", "dup_fa", "send_failed"):
                 if status == "sent":
                     sent += 1
-                else:
+                elif status == "rejected":
                     rejected += 1
-                resolve(entry_id, entry)
+                elif status == "dup_fa":
+                    dup_fa += 1
+                else:
+                    send_failed += 1
+                resolve(entry_id, entry, result.get("fa_title", ""))
             else:
                 failed += 1
                 register_failure(entry_id, entry)
@@ -2799,7 +2927,8 @@ def main() -> None:
 
     elapsed = round(time.time() - start, 1)
     logger.info("=" * 70)
-    logger.info("Finished in %ss | Sent: %d | Rejected: %d | Failed: %d", elapsed, sent, rejected, failed)
+    logger.info("Finished in %ss | Sent: %d | Rejected: %d | FA-dup: %d | Send-failed: %d | Failed: %d",
+                elapsed, sent, rejected, dup_fa, send_failed, failed)
     logger.info("Model usage: %s", model_usage)
     logger.info("Cooldown models (this run): %s", models_cooldown_run)
     logger.info("Queued for next run: %d | State: %d IDs | %d etags", len(state.pending), len(state.seen), len(state.etags))
@@ -2815,6 +2944,7 @@ def main() -> None:
         f"▫️ بررسی‌شده: {total}\n"
         f"▫️ ارسال: {sent}\n"
         f"▫️ رد: {rejected}\n"
+        f"▫️ تکراری (عنوان فارسی): {dup_fa}\n"
         f"▫️ ناموفق: {failed}\n"
         f"▫️ در صف اجرای بعد: {len(state.pending)}\n\n"
         f"🤖 <b>مدل‌های AI استفاده‌شده:</b>\n{usage_lines}\n\n"
