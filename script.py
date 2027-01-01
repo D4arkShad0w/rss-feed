@@ -71,6 +71,7 @@ import logging
 import os
 import re
 import sys
+import subprocess
 import threading
 import time
 import warnings
@@ -149,6 +150,7 @@ ALLOW_PRIVATE_HOSTS = os.getenv("ALLOW_PRIVATE_HOSTS", "").strip().lower() in ("
 
 OPML_FILE = os.getenv("OPML_FILE", "feeds.opml")
 STATE_FILE = os.getenv("STATE_FILE", "seen_ids.json")
+CLAIMS_FILE = os.getenv("CLAIMS_FILE", "telegram_claims.jsonl")
 
 MAX_WORKERS = 8
 POSTS_PER_FEED = _env_int("POSTS_PER_FEED", 100)
@@ -582,6 +584,121 @@ class StateCorrupt(RuntimeError):
     pass
 
 
+class StateCheckpointError(RuntimeError):
+    """A durable claim could not be committed; do not send the Telegram post."""
+
+
+def _persist_durable_claim(keys: Set[str], fa_title: str, when: float) -> None:
+    """Append one small claim record and push it before calling Telegram.
+
+    The large seen_ids.json is deliberately NOT committed per post. Only this
+    append-only JSONL ledger is checkpointed, keeping each commit small.
+    """
+    if os.getenv("STATE_CHECKPOINT_GIT_PUSH", "") != "1":
+        return
+    if os.getenv("GITHUB_ACTIONS", "").lower() != "true":
+        raise StateCheckpointError("Checkpoint push is enabled outside GitHub Actions")
+
+    branch = (os.getenv("GITHUB_REF_NAME") or "").strip()
+    if not branch:
+        raise StateCheckpointError("GITHUB_REF_NAME is missing")
+
+    record = {
+        "ts": float(when),
+        "keys": sorted(str(k) for k in keys if k),
+        "fa_title": str(fa_title or "").strip(),
+    }
+    if not record["keys"]:
+        raise StateCheckpointError("Refusing to persist an empty article claim")
+
+    try:
+        root = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        ledger_abs = os.path.abspath(CLAIMS_FILE)
+        rel = os.path.relpath(ledger_abs, root)
+        if rel == ".." or rel.startswith(".." + os.sep):
+            raise StateCheckpointError("Claims ledger is outside the Git repository")
+
+        with open(ledger_abs, "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+        subprocess.run(
+            ["git", "add", "--", rel], cwd=root,
+            check=True, capture_output=True, text=True,
+        )
+        changed = subprocess.run(
+            ["git", "diff", "--cached", "--quiet", "--", rel],
+            cwd=root, capture_output=True, text=True,
+        )
+        if changed.returncode == 0:
+            raise StateCheckpointError("Claim ledger did not produce a Git change")
+        if changed.returncode != 1:
+            raise StateCheckpointError("Could not inspect staged claim ledger")
+
+        subprocess.run(
+            [
+                "git", "-c", "user.name=github-actions[bot]",
+                "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                "commit", "--only", "-m", "chore: checkpoint Telegram claim [skip ci]",
+                "--", rel,
+            ],
+            cwd=root, check=True, capture_output=True, text=True,
+        )
+        subprocess.run(
+            ["git", "push", "origin", f"HEAD:refs/heads/{branch}"],
+            cwd=root, check=True, capture_output=True, text=True,
+        )
+        logger.info("[STATE] Durable claim pushed (%d keys)", len(record["keys"]))
+    except StateCheckpointError:
+        raise
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or str(exc)).strip()
+        raise StateCheckpointError(
+            f"Git claim checkpoint failed (exit {exc.returncode}): {detail[-1200:]}"
+        ) from exc
+    except Exception as exc:
+        raise StateCheckpointError(f"Could not persist article claim: {exc}") from exc
+
+
+def _load_durable_claim_ledger(state) -> None:
+    """Load claims left by an interrupted runner and treat them as already posted."""
+    if not os.path.isfile(CLAIMS_FILE):
+        return
+    cutoff = time.time() - SENT_TTL_DAYS * 86400
+    loaded = 0
+    try:
+        with open(CLAIMS_FILE, "r", encoding="utf-8") as f:
+            for line_no, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                    ts = float(item.get("ts", 0))
+                    if ts < cutoff:
+                        continue
+                    for key in item.get("keys", []):
+                        if key:
+                            state.seen_keys.setdefault(str(key), ts)
+                    fa_title = str(item.get("fa_title") or "").strip()
+                    if fa_title:
+                        state.mark_fa_title(fa_title, ts)
+                    loaded += 1
+                except Exception as exc:
+                    raise StateCheckpointError(
+                        f"Invalid {CLAIMS_FILE} record on line {line_no}: {exc}"
+                    ) from exc
+    except StateCheckpointError:
+        raise
+    except Exception as exc:
+        raise StateCheckpointError(f"Could not read {CLAIMS_FILE}: {exc}") from exc
+    if loaded:
+        logger.info("[STATE] Loaded %d durable claim record(s)", loaded)
+
+
 def title_hash_of(title: str) -> str:
     t = (title or "").lower().strip()
     if len(t) < MIN_TITLE_DEDUP_LEN:
@@ -707,15 +824,25 @@ def story_keys(entry_id: str, link: str, title: str,
     YouTube video id, arXiv id, CVE), so the same story published per language/format
     (different GUID + URL, same id) is recognised as one story."""
     keys: Set[str] = set()
+    if entry_id:
+        guid = str(entry_id).strip()
+        if guid:
+            keys.add("guid:" + hashlib.sha256(guid.encode("utf-8")).hexdigest()[:32])
     fp = story_fingerprint(title)
     if fp:
         keys.add("fp:" + fp)
     for l in (link, *extra_links):
         if not l:
             continue
-        if _needs_canonical_key(l):
-            c = canonical_link(l)
-            if c:
+        c = canonical_link(l)
+        if c:
+            # Hash every canonical URL so ordinary sites also participate in
+            # durable cross-feed deduplication without storing raw URLs.
+            url_hash = hashlib.sha256(c.encode("utf-8")).hexdigest()
+            keys.add("url:" + url_hash)
+            # Keep the legacy WeChat/Sogou key for compatibility with existing
+            # seen_keys entries written by earlier versions.
+            if _needs_canonical_key(l):
                 keys.add("u:" + c)
         keys |= extract_url_identifiers(l)
     return keys
@@ -922,6 +1049,8 @@ class State:
             os.replace(temp, path)
         except Exception as e:
             logger.error("State save error: %s", e)
+            if os.getenv("STATE_CHECKPOINT_GIT_PUSH", "") == "1":
+                raise StateCheckpointError(f"Could not save {path}: {e}") from e
 
     # ---------- v11.3: claim  →  sendMessage  →  confirm ----------
 
@@ -933,9 +1062,8 @@ class State:
                 return "inflight:" + k
         return None
 
-    def claim(self, keys: Set[str]) -> bool:
-        """Call BEFORE sendMessage: if the entry is free, claim it and write it to disk at once,
-        so a run that is killed while sending leaves a trace that the next run can see."""
+    def claim(self, keys: Set[str], fa_title: str = "") -> bool:
+        """Persist a compact claim to GitHub BEFORE sending the Telegram message."""
         hit = self.is_posted(keys)
         if hit:
             logger.info("[CLAIM] skip — already %s", hit)
@@ -943,7 +1071,10 @@ class State:
         now = time.time()
         for k in keys:
             self.inflight[k] = now
+        if fa_title:
+            self.mark_fa_title(fa_title, now)
         self.save()
+        _persist_durable_claim(keys, fa_title, now)
         return True
 
     def confirm(self, keys: Set[str]) -> None:
@@ -2580,7 +2711,7 @@ def process_entry(entry: Any, index: int, total: int) -> Dict[str, str]:
     entry_id = get_entry_id(entry) or ""
     final_keys = (story_keys(entry_id, entry.get("link", ""), title)
                   | story_keys(entry_id, link, title))   # link may already be the recovered WeChat URL
-    if st is not None and not st.claim(final_keys):
+    if st is not None and not st.claim(final_keys, fa_title=title_fa):
         logger.info("  [RESULT] duplicate — already posted/claimed, skipping")
         return {"status": "sent", "fa_title": title_fa}  # treated as resolved
     success = send_telegram(title=final_title, analysis=analysis, link=link, source=source)
@@ -2728,8 +2859,10 @@ def main() -> None:
     except StateCorrupt as e:
         logger.error("%s — aborting to avoid re-sending old articles.", e)
         tg_send_html("❌ " + _e(str(e)) + "\nاجرا برای جلوگیری از ارسال تکراری متوقف شد.")
-        return
+        raise SystemExit(1)
+    _load_durable_claim_ledger(state)
     state.cleanup()
+    state.save()  # persist recovered claims before any early-return path
 
     # v11.3: hand the live state to process_entry() so it can claim BEFORE sending
     global _STATE
@@ -2912,6 +3045,9 @@ def main() -> None:
         except NoModelsAvailable:
             logger.error("All providers unavailable — aborting (remaining entries stay queued).")
             break
+        except StateCheckpointError:
+            logger.exception("[FATAL] Durable claim could not be pushed; aborting before Telegram send.")
+            raise
         except Exception as e:
             logger.error("[FATAL] %s", e)
             failed += 1

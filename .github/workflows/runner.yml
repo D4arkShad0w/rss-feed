@@ -3,6 +3,7 @@ name: RSS Aggregator Bot
 on:
   workflow_dispatch:
 
+# Serialize all runs so they share one ordered claim ledger and state file.
 concurrency:
   group: rss-aggregator-bot
   cancel-in-progress: false
@@ -16,14 +17,12 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      # Shallow checkout (default depth 1). The old `fetch-depth: 0` downloaded the whole
-      # history on every run, and every run adds a commit that rewrites seen_ids.json.
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # A queued run must see the state committed by the previous run, not the
-          # commit that was current when it was triggered (that caused re-posts).
           ref: ${{ github.ref_name }}
+          fetch-depth: 1
+          persist-credentials: true
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -35,39 +34,40 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run RSS Bot
-        # v11.3: the step must end by itself, so the state-saving step always runs.
+        id: run_bot
         timeout-minutes: 78
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          # Optional secret: comma separated Telegram user ids allowed to use /add and /remove.
-          # Leave the secret undefined to allow everyone who can write in CHAT_ID.
           ADMIN_USER_IDS: ${{ secrets.ADMIN_USER_IDS }}
           MAX_ENTRIES_PER_RUN: "100"
+          STATE_CHECKPOINT_GIT_PUSH: "1"
         run: python script.py run
 
-      # feeds.opml is committed too: /add and /remove change it.
-      - name: Persist state and feed list
-        if: always()
+      # On a clean exit, seen_ids.json contains all ledger claims, so the compact
+      # crash-recovery ledger can be emptied in the same commit.
+      # On failure, preserve the remote ledger for the next run.
+      - name: Persist final state and clear claim ledger
+        if: steps.run_bot.outcome == 'success'
         env:
           BRANCH: ${{ github.ref_name }}
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add seen_ids.json feeds.opml
+          touch telegram_claims.jsonl
+          : > telegram_claims.jsonl
+          git add -- seen_ids.json feeds.opml telegram_claims.jsonl
 
           if git diff --staged --quiet; then
-            echo "No state changes to commit."
+            echo "No final state changes to commit."
             exit 0
           fi
 
-          git commit -m "chore: update state and feeds [skip ci]"
+          git commit -m "chore: persist bot state and clear claim ledger [skip ci]"
 
-          # If someone pushed meanwhile (e.g. you edited feeds.opml on GitHub), rebase on top of it.
-          # -X theirs = on a conflict keep THIS run's version (it is the newest state).
           for attempt in 1 2 3; do
             if git pull --rebase -X theirs --autostash origin "$BRANCH" && git push origin "HEAD:$BRANCH"; then
               exit 0
@@ -76,5 +76,6 @@ jobs:
             git rebase --abort 2>/dev/null || true
             sleep $((attempt * 5))
           done
-          echo "::error::Could not push the state; the next run may re-send articles."
+
+          echo "::error::Could not push final state. Durable claim ledger remains in the remote branch."
           exit 1
